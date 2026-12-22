@@ -22,6 +22,8 @@ BarWidget {
   property int savedPositionMs: 0
   property int pendingSeekMs: -1
   property string repeatMode: "none" // "none", "once", "multiple"
+  property bool shuffleEnabled: false
+  property bool autoPlayNext: true
   property string saveLocation: Quickshell.env("HOME") + "/Music/Quran"
   property string draftSaveLocation: root.saveLocation
   property double totalListenedSeconds: 0
@@ -29,19 +31,29 @@ BarWidget {
   property var reciterSeconds: ({})
   property var dailySeconds: ({}) // { "YYYY-MM-DD": seconds }
   property var favorites: [] // [{ reciterId: "...", surahNum: 1 }, ...]
+  property var favoriteReciters: [] // ["reciterId", ...]
   property int hoveredDayIndex: -1
 
   // --- UI State ---
   property bool popupOpen: false
   property bool browseOpen: false
   property string browseTab: "surah" // "surah", "reciter", or "favorites"
-  property string searchQuery: ""
+  property string browseReciterId: ""
+  property string searchSurah: ""
+  property string searchReciter: ""
+  property string searchFavorites: ""
   property string activePage: "player" // "player", "analytics", "settings"
   property bool downloadConfirmOpen: false
   property int pendingDownloadSurah: 1
   property string pendingDownloadReciterId: ""
   property string pendingDownloadSizeText: "Checking size..."
   property bool checkingDownloadSize: false
+  property bool bulkDownloadConfirmOpen: false
+  property string pendingBulkReciterId: ""
+  property int pendingBulkTotal: 0
+  property int pendingBulkDone: 0
+  property bool isBulkDownloading: false
+  property var bulkQueue: []
   property string downloadStatus: ""
   property bool isDownloading: false
   property var dismissedPartialNotes: ({})
@@ -53,6 +65,7 @@ BarWidget {
   property var reciterHasInstalled: ({})
 
   readonly property var currentReciter: QuranData.getReciter(root.currentReciterId)
+  readonly property var browsedReciter: QuranData.getReciter(root.browseReciterId || root.currentReciterId)
   readonly property var currentSurah: QuranData.getSurah(root.currentSurahNum)
   readonly property bool isPlaying: player.playbackState === MediaPlayer.PlayingState
   readonly property string stateFilePath: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy/quran-audio-state.json"
@@ -64,6 +77,7 @@ BarWidget {
   onPopupOpenChanged: {
     if (root.popupOpen) {
       root.draftSaveLocation = root.saveLocation
+      root.browseReciterId = root.currentReciterId
       refreshInstalledFiles()
     }
   }
@@ -88,10 +102,15 @@ BarWidget {
         var raw = stateFile.text()
         if (!raw || raw.trim() === "") return
         var data = JSON.parse(raw)
-        if (data.currentReciterId) root.currentReciterId = QuranData.getReciter(String(data.currentReciterId)).id
+        if (data.currentReciterId) {
+          root.currentReciterId = QuranData.getReciter(String(data.currentReciterId)).id
+          root.browseReciterId = root.currentReciterId
+        }
         if (data.currentSurahNum >= 1 && data.currentSurahNum <= 114) root.currentSurahNum = Number(data.currentSurahNum)
         if (data.savedPositionMs >= 0) root.savedPositionMs = Number(data.savedPositionMs)
         if (data.repeatMode === "none" || data.repeatMode === "once" || data.repeatMode === "multiple") root.repeatMode = data.repeatMode
+        if (typeof data.shuffleEnabled === "boolean") root.shuffleEnabled = data.shuffleEnabled
+        if (typeof data.autoPlayNext === "boolean") root.autoPlayNext = data.autoPlayNext
         if (data.saveLocation) {
           root.saveLocation = String(data.saveLocation)
           root.draftSaveLocation = root.saveLocation
@@ -101,6 +120,7 @@ BarWidget {
         if (data.reciterSeconds && typeof data.reciterSeconds === "object") root.reciterSeconds = data.reciterSeconds
         if (data.dailySeconds && typeof data.dailySeconds === "object") root.dailySeconds = data.dailySeconds
         if (Array.isArray(data.favorites)) root.favorites = data.favorites
+        if (Array.isArray(data.favoriteReciters)) root.favoriteReciters = data.favoriteReciters
       } catch (e) {
         // Ignore corrupt state file
       }
@@ -113,12 +133,15 @@ BarWidget {
       currentSurahNum: root.currentSurahNum,
       savedPositionMs: root.isPlaying ? player.position : root.savedPositionMs,
       repeatMode: root.repeatMode,
+      shuffleEnabled: root.shuffleEnabled,
+      autoPlayNext: root.autoPlayNext,
       saveLocation: root.saveLocation,
       totalListenedSeconds: Math.round(root.totalListenedSeconds),
       surahSeconds: root.surahSeconds,
       reciterSeconds: root.reciterSeconds,
       dailySeconds: root.dailySeconds,
-      favorites: root.favorites
+      favorites: root.favorites,
+      favoriteReciters: root.favoriteReciters
     }
     stateFile.setText(JSON.stringify(payload, null, 2))
   }
@@ -162,6 +185,24 @@ BarWidget {
       next.push({ reciterId: reciterId, surahNum: Number(surahNum) })
     }
     root.favorites = next
+    root.saveState()
+  }
+
+  function isFavoriteReciter(reciterId) {
+    if (!reciterId) return false
+    return root.favoriteReciters.indexOf(reciterId) !== -1
+  }
+
+  function toggleFavoriteReciter(reciterId) {
+    if (!reciterId) return
+    var next = root.favoriteReciters.slice()
+    var idx = next.indexOf(reciterId)
+    if (idx !== -1) {
+      next.splice(idx, 1)
+    } else {
+      next.push(reciterId)
+    }
+    root.favoriteReciters = next
     root.saveState()
   }
 
@@ -304,8 +345,8 @@ BarWidget {
         if (root.repeatMode === "once") {
           player.position = 0
           player.play()
-        } else if (root.repeatMode === "multiple") {
-          root.nextSurah(true)
+        } else if (root.shuffleEnabled || root.repeatMode === "multiple" || root.autoPlayNext) {
+          root.pickNextSurah(true)
         } else {
           root.savedPositionMs = 0
           root.saveState()
@@ -347,7 +388,10 @@ BarWidget {
   function playSurah(surahNum, reciterId, resumePosMs) {
     // Stop any currently playing audio first to prevent overlapping
     player.stop()
-    if (reciterId) root.currentReciterId = QuranData.getReciter(reciterId).id
+    if (reciterId) {
+      root.currentReciterId = QuranData.getReciter(reciterId).id
+      root.browseReciterId = root.currentReciterId
+    }
     if (surahNum >= 1 && surahNum <= 114) root.currentSurahNum = surahNum
 
     // Always bind to the latest system default output device before playing
@@ -410,25 +454,34 @@ BarWidget {
     }
   }
 
-  function shuffleSurah() {
-    var reciter = root.currentReciter
-    var candidates = []
-    var fallback = []
-    for (var s = 1; s <= 114; s++) {
-      if (QuranData.isSurahAvailable(reciter, s)) {
-        fallback.push(s)
-        if (s !== root.currentSurahNum) candidates.push(s)
+  function toggleShuffle() {
+    root.shuffleEnabled = !root.shuffleEnabled
+    root.saveState()
+  }
+
+  function pickNextSurah(autoPlay) {
+    if (root.shuffleEnabled) {
+      var reciter = root.currentReciter
+      var candidates = []
+      var fallback = []
+      for (var s = 1; s <= 114; s++) {
+        if (QuranData.isSurahAvailable(reciter, s)) {
+          fallback.push(s)
+          if (s !== root.currentSurahNum) candidates.push(s)
+        }
       }
-    }
-    var pool = candidates.length > 0 ? candidates : fallback
-    if (pool.length === 0) return
-    var picked = pool[Math.floor(Math.random() * pool.length)]
-    root.savedPositionMs = 0
-    if (root.isPlaying) {
-      root.playSurah(picked, root.currentReciterId, 0)
+      var pool = candidates.length > 0 ? candidates : fallback
+      if (pool.length === 0) return
+      var picked = pool[Math.floor(Math.random() * pool.length)]
+      root.savedPositionMs = 0
+      if (autoPlay || root.isPlaying) {
+        root.playSurah(picked, root.currentReciterId, 0)
+      } else {
+        root.currentSurahNum = picked
+        root.saveState()
+      }
     } else {
-      root.currentSurahNum = picked
-      root.saveState()
+      root.nextSurah(autoPlay)
     }
   }
 
@@ -520,6 +573,63 @@ BarWidget {
     downloadProcess.running = true
   }
 
+  // --- Bulk Download All Surahs for a Reciter ---
+  Process {
+    id: bulkDownloadProcess
+    onExited: function(exitCode) {
+      root.pendingBulkDone += 1
+      if (exitCode === 0) {
+        root.refreshInstalledFiles()
+      }
+      root.downloadNextInBulkQueue()
+    }
+  }
+
+  function requestBulkDownload(reciterId) {
+    var reciter = QuranData.getReciter(reciterId)
+    if (!reciter || !reciter.specifier) return
+    var missing = []
+    for (var s = 1; s <= 114; s++) {
+      if (!QuranData.isSurahAvailable(reciter, s)) continue
+      if (!root.isSurahInstalled(reciter.id, s)) missing.push(s)
+    }
+    if (missing.length === 0) {
+      root.downloadStatus = "All surahs already downloaded for " + reciter.name
+      downloadStatusTimer.restart()
+      return
+    }
+    root.pendingBulkReciterId = reciter.id
+    root.pendingBulkTotal = missing.length
+    root.pendingBulkDone = 0
+    root.bulkQueue = missing
+    root.bulkDownloadConfirmOpen = true
+  }
+
+  function startBulkDownload() {
+    root.bulkDownloadConfirmOpen = false
+    root.isBulkDownloading = true
+    downloadStatusTimer.stop()
+    root.downloadNextInBulkQueue()
+  }
+
+  function downloadNextInBulkQueue() {
+    if (!root.bulkQueue || root.bulkQueue.length === 0) {
+      root.isBulkDownloading = false
+      var r = QuranData.getReciter(root.pendingBulkReciterId)
+      root.downloadStatus = "Finished downloading " + r.name
+      downloadStatusTimer.restart()
+      root.refreshInstalledFiles()
+      return
+    }
+    var nextSurah = root.bulkQueue.shift()
+    var reciter = QuranData.getReciter(root.pendingBulkReciterId)
+    var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, nextSurah, reciter)
+    var dest = root.localFilePath(reciter.name, nextSurah)
+    root.downloadStatus = "Downloading " + reciter.name + " (" + (root.pendingBulkDone + 1) + "/" + root.pendingBulkTotal + ")..."
+    bulkDownloadProcess.command = ["curl", "-fSL", "--create-dirs", "-o", dest, url]
+    bulkDownloadProcess.running = true
+  }
+
   // --- Helpers ---
   function dateKeyForOffset(daysAgo) {
     var d = new Date()
@@ -560,12 +670,21 @@ BarWidget {
   }
 
   function topEntries(mapObj, isSurah) {
-    var arr = []
+    var combined = {}
     for (var k in mapObj) {
-      if (mapObj.hasOwnProperty(k) && mapObj[k] > 0) {
-        var label = isSurah ? QuranData.getSurah(parseInt(k, 10)).name : QuranData.getReciter(k).name
-        arr.push({ key: k, label: label, seconds: mapObj[k] })
+      if (!mapObj.hasOwnProperty(k)) continue
+      var secs = Number(mapObj[k] || 0)
+      if (secs <= 0) continue
+      var normalizedKey = isSurah ? String(parseInt(k, 10)) : QuranData.getReciter(k).id
+      var label = isSurah ? QuranData.getSurah(parseInt(normalizedKey, 10)).name : QuranData.getReciter(normalizedKey).name
+      if (!combined[normalizedKey]) {
+        combined[normalizedKey] = { key: normalizedKey, label: label, seconds: 0 }
       }
+      combined[normalizedKey].seconds += secs
+    }
+    var arr = []
+    for (var ck in combined) {
+      if (combined.hasOwnProperty(ck)) arr.push(combined[ck])
     }
     arr.sort(function(a, b) { return b.seconds - a.seconds })
     return arr.slice(0, 5)
@@ -702,11 +821,12 @@ BarWidget {
 
       Keys.onPressed: function(event) {
         if (searchField.activeFocus || saveLocationField.activeFocus) return
-        if (root.downloadConfirmOpen) {
+        if (root.downloadConfirmOpen || root.bulkDownloadConfirmOpen) {
           if (event.key === Qt.Key_Escape) {
             if (headProcess.running) headProcess.running = false
             root.checkingDownloadSize = false
             root.downloadConfirmOpen = false
+            root.bulkDownloadConfirmOpen = false
             event.accepted = true
           }
           return
@@ -937,14 +1057,15 @@ BarWidget {
           }
         }
 
-        // Media Controls: Shuffle, Prev, Play/Stop, Next, Repeat
+        // Media Controls: Shuffle toggle, Prev, Play/Stop, Next, Repeat
         RowLayout {
           Layout.alignment: Qt.AlignHCenter
           spacing: Style.space(10)
 
           Button {
             text: "󰒟"
-            onClicked: root.shuffleSurah()
+            opacity: root.shuffleEnabled ? 1.0 : 0.45
+            onClicked: root.toggleShuffle()
           }
 
           Button {
@@ -969,17 +1090,21 @@ BarWidget {
           }
         }
 
-        // External Links: Read & Tafsir
+        // External Links: Read & Tafsir (50/50 full width)
         RowLayout {
-          Layout.alignment: Qt.AlignHCenter
+          Layout.fillWidth: true
           spacing: Style.space(8)
 
           Button {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 1
             text: "Read ↗"
             onClicked: Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number)
           }
 
           Button {
+            Layout.fillWidth: true
+            Layout.preferredWidth: 1
             text: "Tafsir ↗"
             onClicked: Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number + "/1/tafsirs/en-tafisr-ibn-kathir")
           }
@@ -1046,7 +1171,7 @@ BarWidget {
             }
           }
 
-          // Search Box
+          // Search Box (state maintained per tab)
           TextField {
             id: searchField
             Layout.fillWidth: true
@@ -1055,19 +1180,25 @@ BarWidget {
             placeholderText: root.browseTab === "surah"
               ? "Search surah..."
               : (root.browseTab === "reciter" ? "Search reciter..." : "Search favorites...")
-            text: root.searchQuery
-            onTextChanged: root.searchQuery = text
+            text: root.browseTab === "surah"
+              ? root.searchSurah
+              : (root.browseTab === "reciter" ? root.searchReciter : root.searchFavorites)
+            onTextEdited: {
+              if (root.browseTab === "surah") root.searchSurah = text
+              else if (root.browseTab === "reciter") root.searchReciter = text
+              else root.searchFavorites = text
+            }
           }
 
-          // Closable note when current reciter does not have all 114 surahs
+          // Closable note when browsed reciter does not have all 114 surahs
           Rectangle {
             Layout.fillWidth: true
-            readonly property bool isPartial: root.currentReciter
-              && Array.isArray(root.currentReciter.availableSurahs)
-              && root.currentReciter.availableSurahs.length < 114
-            readonly property bool isDismissed: !!root.dismissedPartialNotes[root.currentReciterId]
+            readonly property bool isPartial: root.browsedReciter
+              && Array.isArray(root.browsedReciter.availableSurahs)
+              && root.browsedReciter.availableSurahs.length < 114
+            readonly property bool isDismissed: !!root.dismissedPartialNotes[root.browsedReciter.id]
             visible: root.browseTab === "surah" && isPartial && !isDismissed
-            radius: Style.space(6)
+            radius: Style.cornerRadius
             color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.08)
             border.width: 1
             border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.2)
@@ -1084,7 +1215,7 @@ BarWidget {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
-                text: "Note: " + (root.currentReciter.availableSurahs ? root.currentReciter.availableSurahs.length : 0) + "/114 surahs available for this reciter."
+                text: "Note: " + (root.browsedReciter.availableSurahs ? root.browsedReciter.availableSurahs.length : 0) + "/114 surahs available for " + root.browsedReciter.name + "."
                 color: Commons.Color.popups.text
                 opacity: 0.8
                 font.family: Style.font.family
@@ -1104,7 +1235,7 @@ BarWidget {
                   cursorShape: Qt.PointingHandCursor
                   onClicked: {
                     var next = Object.assign({}, root.dismissedPartialNotes)
-                    next[root.currentReciterId] = true
+                    next[root.browsedReciter.id] = true
                     root.dismissedPartialNotes = next
                   }
                 }
@@ -1137,26 +1268,32 @@ BarWidget {
             clip: true
             spacing: Style.space(2)
             model: {
-              var q = root.searchQuery.toLowerCase().trim()
+              var q = (root.browseTab === "surah"
+                ? root.searchSurah
+                : (root.browseTab === "reciter" ? root.searchReciter : root.searchFavorites)
+              ).toLowerCase().trim()
+
               if (root.browseTab === "surah") {
                 var res = []
                 for (var i = 0; i < QuranData.SURAHS.length; i++) {
                   var s = QuranData.SURAHS[i]
-                  if (!QuranData.isSurahAvailable(root.currentReciter, s.number)) continue
+                  if (!QuranData.isSurahAvailable(root.browsedReciter, s.number)) continue
                   if (!q || s.name.toLowerCase().indexOf(q) !== -1 || String(s.number).indexOf(q) !== -1) {
                     res.push(s)
                   }
                 }
                 return res
               } else if (root.browseTab === "reciter") {
-                var rRes = []
+                var favs = []
+                var others = []
                 for (var j = 0; j < QuranData.RECITERS.length; j++) {
                   var r = QuranData.RECITERS[j]
                   if (!q || r.name.toLowerCase().indexOf(q) !== -1) {
-                    rRes.push(r)
+                    if (root.isFavoriteReciter(r.id)) favs.push(r)
+                    else others.push(r)
                   }
                 }
-                return rRes
+                return favs.concat(others)
               } else {
                 var fRes = []
                 for (var k = 0; k < root.favorites.length; k++) {
@@ -1184,23 +1321,26 @@ BarWidget {
               id: listRow
               width: browseList.width
               height: root.browseTab === "favorites" ? Style.space(44) : Style.space(32)
-              radius: Style.space(6)
+              radius: Style.cornerRadius
 
               readonly property bool isSurahTab: root.browseTab === "surah"
+              readonly property bool isReciterTab: root.browseTab === "reciter"
               readonly property bool isFavTab: root.browseTab === "favorites"
               readonly property int itemSurahNum: isFavTab ? modelData.surahNum : (isSurahTab ? modelData.number : 0)
-              readonly property string itemReciterId: isFavTab ? modelData.reciterId : (isSurahTab ? root.currentReciterId : modelData.id)
+              readonly property string itemReciterId: isFavTab
+                ? modelData.reciterId
+                : (isSurahTab ? root.browsedReciter.id : modelData.id)
               readonly property bool isSelected: isFavTab
                 ? (modelData.reciterId === root.currentReciterId && modelData.surahNum === root.currentSurahNum)
                 : (isSurahTab
-                    ? (modelData.number === root.currentSurahNum)
+                    ? (itemReciterId === root.currentReciterId && modelData.number === root.currentSurahNum)
                     : (modelData.id === root.currentReciterId))
               readonly property bool installed: (isSurahTab || isFavTab)
                 ? root.isSurahInstalled(itemReciterId, itemSurahNum)
                 : !!root.reciterHasInstalled[modelData.id]
               readonly property bool starred: (isSurahTab || isFavTab)
                 ? root.isFavorite(itemReciterId, itemSurahNum)
-                : false
+                : root.isFavoriteReciter(modelData.id)
 
               color: isSelected
                 ? Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.14)
@@ -1218,14 +1358,13 @@ BarWidget {
                 onClicked: {
                   if (isSurahTab) {
                     root.savedPositionMs = 0
-                    root.playSurah(modelData.number, root.currentReciterId, 0)
+                    root.playSurah(modelData.number, root.browsedReciter.id, 0)
                   } else if (isFavTab) {
                     root.savedPositionMs = 0
                     root.playSurah(modelData.surahNum, modelData.reciterId, 0)
                   } else {
-                    root.currentReciterId = modelData.id
+                    root.browseReciterId = modelData.id
                     root.browseTab = "surah"
-                    root.saveState()
                   }
                 }
               }
@@ -1267,19 +1406,26 @@ BarWidget {
                   }
                 }
 
-                // Star button (toggle favorite)
+                // Star button (favorite surah or favorite reciter)
                 Button {
-                  visible: (isSurahTab && root.currentReciterId !== "") || isFavTab
+                  visible: (isSurahTab && root.browsedReciter.id !== "") || isFavTab || isReciterTab
                   text: starred ? "󰓎" : "󰓒"
                   opacity: starred ? 1.0 : 0.6
-                  onClicked: root.toggleFavorite(itemReciterId, itemSurahNum)
+                  onClicked: {
+                    if (isReciterTab) root.toggleFavoriteReciter(modelData.id)
+                    else root.toggleFavorite(itemReciterId, itemSurahNum)
+                  }
                 }
 
-                // Download button when not installed
+                // Download button (single surah when not installed, or bulk download for reciter)
                 Button {
-                  visible: (isSurahTab || isFavTab) && !installed && itemReciterId !== ""
+                  visible: ((isSurahTab || isFavTab) && !installed && itemReciterId !== "") || isReciterTab
                   text: "󰇚"
-                  onClicked: root.requestDownload(itemSurahNum, itemReciterId)
+                  enabled: isReciterTab ? !root.isBulkDownloading : true
+                  onClicked: {
+                    if (isReciterTab) root.requestBulkDownload(modelData.id)
+                    else root.requestDownload(itemSurahNum, itemReciterId)
+                  }
                 }
 
                 // Delete button when installed
@@ -1349,7 +1495,7 @@ BarWidget {
               }
 
               Rectangle {
-                radius: Style.space(3)
+                radius: Style.cornerRadius
                 color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.05)
                 border.width: 1
                 border.color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, historySection.hoveredEntry ? 0.5 : 0.2)
@@ -1394,7 +1540,7 @@ BarWidget {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: parent.width + Style.space(2)
                     height: parent.height - Style.space(16)
-                    radius: Style.space(2)
+                    radius: Style.cornerRadius
                     color: Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, dayBarSlot.hovered ? 0.14 : 0)
                   }
 
@@ -1404,7 +1550,7 @@ BarWidget {
                     anchors.bottomMargin: Style.space(2)
                     width: parent.width - Style.space(2)
                     height: dayBarSlot.barH
-                    radius: Style.space(1)
+                    radius: Style.cornerRadius
                     color: Commons.Color.popups.text
                     opacity: dayBarSlot.hovered ? 1.0 : 0.85
                   }
@@ -1416,7 +1562,7 @@ BarWidget {
                     anchors.bottomMargin: Style.space(4)
                     width: parent.width - Style.space(2)
                     height: Style.space(3)
-                    radius: Style.space(1)
+                    radius: Style.cornerRadius
                     color: Commons.Color.popups.text
                     opacity: modelData.seconds > 0 ? 0.9 : 0.2
                   }
@@ -1537,7 +1683,7 @@ BarWidget {
             anchors.verticalCenter: parent.verticalCenter
             width: Style.space(26)
             height: Style.space(24)
-            radius: Style.space(4)
+            radius: Style.cornerRadius
             visible: String(root.draftSaveLocation || "").trim() !== root.saveLocation
             color: saveDirMouse.containsMouse
               ? Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.22)
@@ -1558,6 +1704,29 @@ BarWidget {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onClicked: root.applySaveLocation()
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          Layout.topMargin: Style.space(6)
+          spacing: Style.space(8)
+
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: "Autoplay next surah"
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Switch {
+            checked: root.autoPlayNext
+            onToggled: {
+              root.autoPlayNext = checked
+              root.saveState()
             }
           }
         }
@@ -1615,7 +1784,7 @@ BarWidget {
       anchors.fill: parent
       z: 20
       visible: root.downloadConfirmOpen
-      color: Qt.rgba(0, 0, 0, 0)
+      color: Qt.rgba(0, 0, 0, 0.55)
       radius: Style.cornerRadius
 
       MouseArea {
@@ -1695,6 +1864,78 @@ BarWidget {
               text: "Download"
               enabled: !root.checkingDownloadSize
               onClicked: root.startDownload()
+            }
+          }
+        }
+      }
+    }
+
+    // Bulk Download Confirmation Popup Overlay
+    Rectangle {
+      id: bulkDownloadModalOverlay
+      anchors.fill: parent
+      z: 21
+      visible: root.bulkDownloadConfirmOpen
+      color: Qt.rgba(0, 0, 0, 0.55)
+      radius: Style.cornerRadius
+
+      MouseArea {
+        anchors.fill: parent
+        onClicked: root.bulkDownloadConfirmOpen = false
+      }
+
+      Rectangle {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Style.space(16), Style.space(280))
+        implicitHeight: bulkModalCol.implicitHeight + Style.space(20)
+        color: Commons.Color.popups.background
+        border.width: 1
+        border.color: Commons.Color.popups.border
+        radius: Style.cornerRadius
+
+        MouseArea {
+          anchors.fill: parent
+          // Swallow clicks inside modal card
+        }
+
+        ColumnLayout {
+          id: bulkModalCol
+          anchors.fill: parent
+          anchors.margins: Style.space(10)
+          spacing: Style.space(8)
+
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: "Download all missing surahs for " + QuranData.getReciter(root.pendingBulkReciterId).name + "?"
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: root.pendingBulkTotal + " surahs will be downloaded to " + root.saveLocation
+            color: Commons.Color.popups.text
+            opacity: 0.78
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          RowLayout {
+            Layout.alignment: Qt.AlignRight
+            spacing: Style.space(8)
+            Button {
+              text: "Cancel"
+              onClicked: root.bulkDownloadConfirmOpen = false
+            }
+            Button {
+              text: "Download All"
+              onClicked: root.startBulkDownload()
             }
           }
         }
