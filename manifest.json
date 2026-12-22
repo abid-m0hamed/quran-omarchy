@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.abid-m0hamed.quran-omarchy",
+  "name": "Quran Audio Player",
+  "version": "1.0.0",
+  "author": "abid-m0hamed",
+  "description": "Listen to Quran recitations with reciter/surah browsing, offline downloads, state persistence, and listening analytics.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Quran Audio Player",
+    "description": "Quran audio player with reciter and surah browser, offline downloads, and listening analytics",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
