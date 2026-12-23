@@ -2,6 +2,12 @@
 
 An Omarchy shell bar widget for streaming and offline playback of Quran recitations, featuring persistent state, reciter and surah management, and listening analytics.
 
+![Desktop Screenshot](preview.png)
+![Bar Widget](screenshots/homepage.png)
+![Analytics Page](screenshots/analytics.png)
+![Settings Page](screenshots/settings.png)
+
+
 ## Features
 
 - **Offline Playback & Storage Management**: Download surahs locally with pre-download HTTP `HEAD` size inspection, delete cached files directly from the library, and configure a custom storage directory (default: `~/Music/Quran/{reciter_name}`). Changing the directory triggers an automatic rescan so missing or incomplete files are accurately flagged.
