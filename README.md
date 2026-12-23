@@ -34,20 +34,26 @@ omarchy bar put io.github.abid-m0hamed.quran-omarchy --section right
 - **Library**: Expand **Browse** to switch between **Surah**, **Reciter**, and **Favorites**, search, star items, download for offline use, or remove local files.
 - **Settings**: Update the download directory directly in the input field. An inline save button appears when the path differs from the stored location; saving or pressing `Enter` immediately re-scans the directory.
 
-### Keybindings
+## Keybindings
 
 | Key | Action |
-| :--- | :--- |
+| --- | --- |
 | `Space` | Play / Stop |
-| `←` / `p` | Previous surah |
-| `→` / `n` | Next surah |
+| `←` / `→` | Seek -15s / +15s |
+| `p` / `n` | Previous / Next surah |
 | `r` | Cycle repeat mode |
 | `b` | Toggle Browse |
 | `f` | Toggle favorite |
-| `a` | Open Analytics |
-| `s` | Open Settings |
+| `a` | Analytics |
+| `s` | Settings |
 | `/` | Focus search |
 | `Esc` | Back / Close |
+
+## Offline Downloads
+
+- Download individual surahs or bulk download all missing surahs for a reciter.
+- Delete individual downloaded surahs or remove all downloaded surahs for a reciter once all available surahs are downloaded.
+- All download, delete, and status notifications use confirmation/status modal overlays instead of inline text.
 
 ## Removal
 
@@ -60,3 +66,7 @@ omarchy-shell shell rescanPlugins
 ## Credits
 
 - Audio recitations API provided by [way2quran.com](https://way2quran.com/).
+
+## License
+
+This project is licensed under the MIT License. See the [License](LICENSE) file for details.
