@@ -60,7 +60,6 @@ BarWidget {
   // --- Bulk Download Control State ---
   property bool bulkCancelRequested: false
   property bool bulkRunningInBackground: false
-  property bool isPublishing: false
   property int pendingBulkCurrentSurah: 0
 
   // --- Delete Confirmation & Status Notification Modal State ---
@@ -76,6 +75,10 @@ BarWidget {
   // --- Installed Files & Performance Caches ---
   // Map of "reciterId/surahNum" -> true
   property var installedMap: ({})
+  // Plugin-owned downloads, keyed by canonical library root + reciter + surah
+  property var ownedDownloads: ({})
+  // Canonical path of the current saveLocation (empty if missing/unavailable)
+  property string canonicalSaveLocation: ""
   // Map of "reciterId" -> true
   property var reciterHasInstalled: ({})
   // Map of "reciterId" -> number of installed surahs (avoids O(114) scan per reciter row)
@@ -99,8 +102,9 @@ BarWidget {
   readonly property var browsedReciter: QuranData.getReciter(root.browseReciterId || root.currentReciterId)
   readonly property var currentSurah: QuranData.getSurah(root.currentSurahNum)
   readonly property bool isPlaying: player.playbackState === MediaPlayer.PlayingState
-  readonly property string stateFilePath: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy/quran-audio-state.json"
-  readonly property string downloadTmpDir: String(root.saveLocation).replace(/\/+$/, "") + "/.quran-tmp"
+  readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")
+  readonly property string stateFilePath: root.stateDir + "/omarchy/quran-audio-state.json"
+  readonly property string libraryManifestPath: root.stateDir + "/omarchy/quran-audio-downloads.json"
 
   function close() {
     root.popupOpen = false
@@ -185,6 +189,7 @@ BarWidget {
     if (root.popupOpen) {
       root.draftSaveLocation = root.saveLocation
       root.browseReciterId = root.currentReciterId
+      resolveCanonicalSaveLocation()
       refreshInstalledFiles()
       rebuildBrowseModel()
     }
@@ -222,6 +227,8 @@ BarWidget {
   Component.onCompleted: {
     root.cachedTodayKey = root.dateKeyForOffset(0)
     stateFile.reload()
+    libraryManifestFile.reload()
+    resolveCanonicalSaveLocation()
     refreshInstalledFiles()
   }
 
@@ -258,9 +265,152 @@ BarWidget {
         if (Array.isArray(data.favoriteReciters)) root.favoriteReciters = data.favoriteReciters
         if (root.activePage === "analytics") root.refreshAnalyticsCache()
         root.rebuildBrowseModel()
+        root.resolveCanonicalSaveLocation()
       } catch (e) {
         // Ignore corrupt state file
       }
+    }
+  }
+
+  // --- Plugin Download Ownership Manifest ---
+  FileView {
+    id: libraryManifestFile
+    path: root.libraryManifestPath
+    onLoaded: {
+      try {
+        var raw = libraryManifestFile.text()
+        var clean = {}
+        if (raw && raw.trim() !== "") {
+          var data = JSON.parse(raw)
+          var files = (data && data.files && typeof data.files === "object") ? data.files : {}
+          for (var k in files) {
+            if (!Object.prototype.hasOwnProperty.call(files, k)) continue
+            if (!root.isValidOwnedRecord(files[k])) continue
+            var rec = files[k]
+            clean[root.ownershipKey(rec.libraryRoot, rec.reciterId, rec.surahNum)] = {
+              libraryRoot: String(rec.libraryRoot),
+              reciterId: String(rec.reciterId),
+              reciterName: String(rec.reciterName),
+              surahNum: Number(rec.surahNum),
+              relativePath: String(rec.relativePath),
+              dev: String(rec.dev),
+              ino: String(rec.ino),
+              size: String(rec.size),
+              mtime: String(rec.mtime)
+            }
+          }
+        }
+        root.ownedDownloads = clean
+        root.rebuildBrowseModel()
+      } catch (e) {
+        root.ownedDownloads = ({})
+      }
+    }
+  }
+
+  function findExactReciter(reciterId) {
+    if (!reciterId) return null
+    for (var i = 0; i < QuranData.RECITERS.length; i++) {
+      if (QuranData.RECITERS[i].id === reciterId) return QuranData.RECITERS[i]
+    }
+    return null
+  }
+
+  function ownershipKey(libraryRoot, reciterId, surahNum) {
+    return JSON.stringify([String(libraryRoot), String(reciterId), Number(surahNum)])
+  }
+
+  function isValidOwnedRecord(rec) {
+    if (!rec || typeof rec !== "object") return false
+    if (typeof rec.libraryRoot !== "string" || rec.libraryRoot.charAt(0) !== "/" || rec.libraryRoot === "/") return false
+    if (typeof rec.reciterId !== "string" || typeof rec.reciterName !== "string") return false
+    var reciter = root.findExactReciter(rec.reciterId)
+    if (!reciter || reciter.name !== rec.reciterName) return false
+    var surahNum = Number(rec.surahNum)
+    if (!(surahNum >= 1 && surahNum <= 114) || Math.floor(surahNum) !== surahNum) return false
+    var expectedRelative = reciter.name + "/" + QuranData.padSurah(surahNum) + ".mp3"
+    if (rec.relativePath !== expectedRelative) return false
+    if (!/^\d+$/.test(String(rec.dev))) return false
+    if (!/^\d+$/.test(String(rec.ino))) return false
+    if (!/^\d+$/.test(String(rec.size))) return false
+    if (!/^\d+$/.test(String(rec.mtime))) return false
+    return true
+  }
+
+  function saveLibraryManifest() {
+    libraryManifestFile.setText(JSON.stringify({ version: 1, files: root.ownedDownloads }, null, 2))
+  }
+
+  function ownedRecordForCurrentLibrary(reciterId, surahNum) {
+    if (!root.canonicalSaveLocation) return null
+    return root.ownedDownloads[root.ownershipKey(root.canonicalSaveLocation, reciterId, surahNum)] || null
+  }
+
+  function isSurahOwned(reciterId, surahNum) {
+    return !!root.ownedRecordForCurrentLibrary(reciterId, surahNum)
+  }
+
+  function ownedRecordsForReciter(reciterId) {
+    var out = []
+    if (!root.canonicalSaveLocation) return out
+    for (var k in root.ownedDownloads) {
+      if (!Object.prototype.hasOwnProperty.call(root.ownedDownloads, k)) continue
+      var rec = root.ownedDownloads[k]
+      if (rec && rec.libraryRoot === root.canonicalSaveLocation && rec.reciterId === reciterId) {
+        out.push(rec)
+      }
+    }
+    return out
+  }
+
+  function hasOwnedForReciter(reciterId) {
+    return root.ownedRecordsForReciter(reciterId).length > 0
+  }
+
+  function recordPublishedDownload(reciterId, surahNum, output) {
+    var reciter = root.findExactReciter(reciterId)
+    if (!reciter || !reciter.name) return null
+    var lines = String(output || "").split("\n")
+    var statLine = lines.length > 0 ? String(lines[0]).replace(/\r$/, "") : ""
+    var libraryRoot = lines.length > 1 ? String(lines[1]).replace(/\r$/, "") : ""
+    var m = statLine.match(/^(\d+) (\d+) (\d+) (\d+)$/)
+    if (!m) return null
+    if (!libraryRoot || libraryRoot.charAt(0) !== "/" || libraryRoot === "/") return null
+    var record = {
+      libraryRoot: libraryRoot,
+      reciterId: reciter.id,
+      reciterName: reciter.name,
+      surahNum: Number(surahNum),
+      relativePath: reciter.name + "/" + QuranData.padSurah(surahNum) + ".mp3",
+      dev: m[1],
+      ino: m[2],
+      size: m[3],
+      mtime: m[4]
+    }
+    if (!root.isValidOwnedRecord(record)) return null
+    var next = Object.assign({}, root.ownedDownloads)
+    next[root.ownershipKey(record.libraryRoot, record.reciterId, record.surahNum)] = record
+    root.ownedDownloads = next
+    root.saveLibraryManifest()
+    return record
+  }
+
+  function removeOwnedRecords(records) {
+    var next = Object.assign({}, root.ownedDownloads)
+    var changed = false
+    for (var i = 0; i < records.length; i++) {
+      var rec = records[i]
+      if (!rec) continue
+      var key = root.ownershipKey(rec.libraryRoot, rec.reciterId, rec.surahNum)
+      var current = next[key]
+      if (current && current.dev === rec.dev && current.ino === rec.ino) {
+        delete next[key]
+        changed = true
+      }
+    }
+    if (changed) {
+      root.ownedDownloads = next
+      root.saveLibraryManifest()
     }
   }
 
@@ -294,8 +444,10 @@ BarWidget {
     root.reciterHasInstalled = ({})
     root.reciterInstalledCount = ({})
     root.reciterAllInstalled = ({})
+    root.canonicalSaveLocation = ""
     root.rebuildBrowseModel()
     root.saveState()
+    root.resolveCanonicalSaveLocation()
     root.refreshInstalledFiles()
   }
 
@@ -424,54 +576,203 @@ BarWidget {
     return cleanDir + "/" + reciterName
   }
 
-  function tmpPathFor(reciterName, surahNum) {
-    var safeName = String(reciterName).replace(/[^A-Za-z0-9._-]/g, "_")
-    return root.downloadTmpDir + "/" + safeName + "-" + QuranData.padSurah(surahNum) + ".part"
+  // --- Canonical Library Root Resolution ---
+  Process {
+    id: canonicalRootProcess
+    property string requestedBase: ""
+    stdout: StdioCollector {
+      id: canonicalRootStdout
+      onStreamFinished: {
+        if (canonicalRootProcess.requestedBase !== String(root.saveLocation)) return
+        var value = String(this.text || "").trim()
+        if (value && value.charAt(0) === "/" && value !== "/") {
+          root.canonicalSaveLocation = value
+        } else {
+          root.canonicalSaveLocation = ""
+        }
+      }
+    }
   }
 
-  function publishTemp(tmpFile, destFile) {
-    // Ensure destination dir exists, then atomic rename on same filesystem
-    var cmd = 'mkdir -p -- "$(dirname "$2")" && mv -f -- "$1" "$2"'
-    return ["sh", "-c", cmd, "_", tmpFile, destFile]
+  function resolveCanonicalSaveLocation() {
+    if (canonicalRootProcess.running) canonicalRootProcess.running = false
+    var base = String(root.saveLocation)
+    canonicalRootProcess.requestedBase = base
+    var script = 'base=$1; if [ -e "$base" ]; then r=$(realpath -e -- "$base" 2>/dev/null) || exit 0; if [ -d "$r" ] && [ "$r" != "/" ]; then printf "%s\\n" "$r"; fi; fi'
+    canonicalRootProcess.command = ["sh", "-c", script, "_", base]
+    canonicalRootProcess.running = true
   }
 
-  // --- Delete Downloaded File / Reciter Directory ---
+  // --- Validated Transfer and Deletion Helpers ---
+  function buildDownloadCommand(baseLocation, reciterName, surahNum, url) {
+    var fileName = QuranData.padSurah(surahNum) + ".mp3"
+    var script = [
+      'set -eu',
+      'umask 077',
+      'base=$1; reciter=$2; file=$3; url=$4',
+      'case "$reciter" in ""|"."|".."|*/*) exit 10 ;; esac',
+      'stage=""',
+      'tmp=""',
+      'cleanup() {',
+      '  if [ -n "$tmp" ] && { [ -e "$tmp" ] || [ -L "$tmp" ]; }; then rm -f -- "$tmp" 2>/dev/null || true; fi',
+      '  if [ -n "$stage" ]; then rmdir -- "$stage" 2>/dev/null || true; fi',
+      '}',
+      'trap cleanup EXIT HUP INT TERM',
+      'mkdir -p -- "$base"',
+      'base_real=$(realpath -e -- "$base")',
+      'test -d "$base_real"',
+      'test "$base_real" != "/"',
+      'stage=$(mktemp -d -- "$base_real/.quran-part.XXXXXXXXXX")',
+      'chmod 700 -- "$stage"',
+      'tmp=$(mktemp -- "$stage/part.XXXXXXXXXX")',
+      'chmod 600 -- "$tmp"',
+      'curl -fSL --max-time 600 --max-filesize 52428800 -o "$tmp" --url "$url"',
+      'test -f "$tmp"',
+      'test ! -L "$tmp"',
+      'tmp_real=$(realpath -e -- "$tmp")',
+      'test "$(dirname -- "$tmp_real")" = "$stage"',
+      'destdir="$base_real/$reciter"',
+      'if [ -e "$destdir" ] || [ -L "$destdir" ]; then',
+      '  test -d "$destdir"',
+      '  test ! -L "$destdir"',
+      'else',
+      '  mkdir -- "$destdir"',
+      'fi',
+      'destdir_real=$(realpath -e -- "$destdir")',
+      'test "$destdir_real" = "$destdir"',
+      'test -d "$destdir_real"',
+      'test ! -L "$destdir"',
+      'dest="$destdir_real/$file"',
+      'if [ -e "$dest" ] || [ -L "$dest" ]; then exit 20; fi',
+      'ln -- "$tmp" "$dest"',
+      'rm -f -- "$tmp"',
+      'tmp=""',
+      'rmdir -- "$stage" 2>/dev/null || true',
+      'stage=""',
+      'stat -c "%d %i %s %Y" -- "$dest"',
+      'printf "%s\\n" "$base_real"'
+    ].join("\n")
+    return ["sh", "-c", script, "_", String(baseLocation), String(reciterName), fileName, String(url)]
+  }
+
+  function buildDeleteCommand(libraryRoot, reciterName, records) {
+    var script = [
+      'set -eu',
+      'root=$1',
+      'reciter=$2',
+      'shift 2',
+      'case "$reciter" in ""|"."|".."|*/*) exit 10 ;; esac',
+      'test "$#" -ge 3',
+      'root_real=$(realpath -e -- "$root")',
+      'test "$root_real" = "$root"',
+      'test -d "$root_real"',
+      'test "$root_real" != "/"',
+      'destdir="$root_real/$reciter"',
+      'if [ -L "$destdir" ]; then exit 30; fi',
+      'if [ ! -e "$destdir" ]; then',
+      '  skipped=$(($# / 3))',
+      '  printf "done\\t%s\\t%s\\n" "0" "$skipped"',
+      '  exit 0',
+      'fi',
+      'test -d "$destdir"',
+      'destdir_real=$(realpath -e -- "$destdir")',
+      'test "$destdir_real" = "$destdir"',
+      'removed=0',
+      'skipped=0',
+      'while [ "$#" -gt 0 ]; do',
+      '  rel=$1; dev=$2; ino=$3; shift 3',
+      '  case "$rel" in',
+      '    "$reciter"/[0-9][0-9][0-9].mp3) ;;',
+      '    *) skipped=$((skipped + 1)); continue ;;',
+      '  esac',
+      '  file=${rel#"$reciter"/}',
+      '  dest="$destdir_real/$file"',
+      '  if [ -L "$dest" ] || [ ! -e "$dest" ] || [ ! -f "$dest" ]; then',
+      '    skipped=$((skipped + 1)); continue',
+      '  fi',
+      '  dest_real=$(realpath -e -- "$dest" 2>/dev/null) || { skipped=$((skipped + 1)); continue; }',
+      '  if [ "$dest_real" != "$dest" ]; then skipped=$((skipped + 1)); continue; fi',
+      '  cur=$(stat -c "%d %i" -- "$dest" 2>/dev/null) || { skipped=$((skipped + 1)); continue; }',
+      '  if [ "$cur" != "$dev $ino" ]; then skipped=$((skipped + 1)); continue; fi',
+      '  rm -f -- "$dest"',
+      '  removed=$((removed + 1))',
+      '  printf "removed\\t%s\\n" "$rel"',
+      'done',
+      'if [ ! -L "$destdir" ] && [ -d "$destdir" ]; then rmdir -- "$destdir" 2>/dev/null || true; fi',
+      'printf "done\\t%s\\t%s\\n" "$removed" "$skipped"'
+    ].join("\n")
+    var args = ["sh", "-c", script, "_", String(libraryRoot), String(reciterName)]
+    for (var i = 0; i < records.length; i++) {
+      args.push(String(records[i].relativePath), String(records[i].dev), String(records[i].ino))
+    }
+    return args
+  }
+
+  // --- Delete Plugin-Owned Files Only ---
   Process {
     id: deleteProcess
+    property string reciterId: ""
+    property int surahNum: 0
+    property bool isBulk: false
+    property var records: []
+    stdout: StdioCollector {
+      id: deleteStdout
+      waitForEnd: true
+    }
     onExited: function(exitCode) {
-      var r = QuranData.getReciter(root.pendingDeleteReciterId)
-      var s = QuranData.getSurah(root.pendingDeleteSurahNum)
+      var reciter = root.findExactReciter(deleteProcess.reciterId)
       if (exitCode === 0) {
-        if (root.pendingDeleteIsBulk) {
-          if (root.currentReciterId === root.pendingDeleteReciterId && root.isPlaying) {
-            var currentSrc = String(player.source)
-            if (currentSrc.indexOf("file://" + root.localReciterDirPath(r.name) + "/") === 0) {
+        var removed = []
+        var skipped = 0
+        var lines = String(deleteStdout.text || "").split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].replace(/\r$/, "")
+          if (line.indexOf("removed\t") === 0) {
+            removed.push(line.substring(8))
+          } else if (line.indexOf("done\t") === 0) {
+            var parts = line.split("\t")
+            skipped = parseInt(parts[2], 10) || 0
+          }
+        }
+        root.removeOwnedRecords(deleteProcess.records)
+        if (reciter) {
+          var currentRel = reciter.name + "/" + QuranData.padSurah(root.currentSurahNum) + ".mp3"
+          if (root.currentReciterId === reciter.id && removed.indexOf(currentRel) !== -1) {
+            if (root.isPlaying) {
               player.stop()
               root.savedPositionMs = 0
             }
           }
-          root.showStatusModal("Deleted", "Deleted downloaded surahs for " + r.name + ".")
-        } else {
-          if (root.currentReciterId === root.pendingDeleteReciterId && root.currentSurahNum === root.pendingDeleteSurahNum) {
-            var singleSrc = String(player.source)
-            var targetFile = "file://" + root.localFilePath(r.name, root.pendingDeleteSurahNum)
-            if (singleSrc === targetFile && root.isPlaying) {
-              player.stop()
-              root.savedPositionMs = 0
+          if (deleteProcess.isBulk) {
+            if (removed.length === 0 && skipped > 0) {
+              root.showStatusModal("Delete Skipped", "No plugin-recorded files matched for " + reciter.name + ".")
+            } else {
+              root.showStatusModal("Deleted", "Deleted " + removed.length + " downloaded surah(s) for " + reciter.name + "."
+                + (skipped > 0 ? " Skipped " + skipped + " changed or missing file(s)." : ""))
+            }
+          } else {
+            var surah = QuranData.getSurah(deleteProcess.surahNum)
+            if (removed.length > 0) {
+              root.showStatusModal("Deleted", "Deleted Surah " + surah.name + " - " + reciter.name + ".")
+            } else {
+              root.showStatusModal("Delete Skipped", "The recorded file was changed or missing.")
             }
           }
-          root.showStatusModal("Deleted", "Deleted Surah " + s.name + " - " + r.name + ".")
         }
         root.refreshInstalledFiles()
       } else {
-        root.showStatusModal("Delete Failed", "Failed to delete the selected file(s).")
+        root.showStatusModal("Delete Failed", "Refusing to delete unverified files.")
       }
     }
   }
 
   function requestDeleteSurah(reciterId, surahNum) {
-    var reciter = QuranData.getReciter(reciterId || root.currentReciterId)
+    var reciter = root.findExactReciter(reciterId || root.currentReciterId)
     if (!reciter || !reciter.name) return
+    if (!root.ownedRecordForCurrentLibrary(reciter.id, surahNum)) {
+      root.showStatusModal("Delete Unavailable", "This file is not recorded as downloaded by this plugin.")
+      return
+    }
     root.pendingDeleteIsBulk = false
     root.pendingDeleteReciterId = reciter.id
     root.pendingDeleteSurahNum = surahNum
@@ -479,8 +780,12 @@ BarWidget {
   }
 
   function requestDeleteReciter(reciterId) {
-    var reciter = QuranData.getReciter(reciterId)
+    var reciter = root.findExactReciter(reciterId)
     if (!reciter || !reciter.name) return
+    if (!root.hasOwnedForReciter(reciter.id)) {
+      root.showStatusModal("Delete Unavailable", "No files for this reciter are recorded as downloaded by this plugin.")
+      return
+    }
     root.pendingDeleteIsBulk = true
     root.pendingDeleteReciterId = reciter.id
     root.pendingDeleteSurahNum = 0
@@ -488,44 +793,32 @@ BarWidget {
   }
 
   function confirmDelete() {
-    var reciter = QuranData.getReciter(root.pendingDeleteReciterId)
+    var reciter = root.findExactReciter(root.pendingDeleteReciterId)
     root.deleteConfirmOpen = false
     if (!reciter || !reciter.name) return
     if (deleteProcess.running) deleteProcess.running = false
-
-    var baseDir = String(root.saveLocation).replace(/\/+$/, "")
-    var reciterDir = baseDir + "/" + reciter.name
-
-    // Safety: ensure the target directory is inside saveLocation
-    if (reciterDir.indexOf(baseDir + "/") !== 0
-        || reciter.name.indexOf("/") !== -1
-        || reciter.name.indexOf("..") !== -1) {
-      root.showStatusModal("Delete Failed", "Refusing to delete outside the download directory.")
+    if (!root.canonicalSaveLocation) {
+      root.showStatusModal("Delete Failed", "The download library location is unavailable.")
       return
     }
 
+    var records = []
     if (root.pendingDeleteIsBulk) {
-      // Only remove plugin-owned files: NNN.mp3 for available surahs
-      var files = []
-      var expected = Array.isArray(reciter.availableSurahs)
-        ? reciter.availableSurahs
-        : (function() { var a = []; for (var i = 1; i <= 114; i++) a.push(i); return a })()
-      for (var i = 0; i < expected.length; i++) {
-        files.push(reciterDir + "/" + QuranData.padSurah(expected[i]) + ".mp3")
-      }
-      // rm -f each owned file, then rmdir only if empty (never -rf the dir)
-      deleteProcess.command = ["sh", "-c",
-        'for f in "$@"; do rm -f -- "$f"; done; rmdir -- "$0" 2>/dev/null || true',
-        reciterDir
-      ].concat(files)
+      records = root.ownedRecordsForReciter(reciter.id)
     } else {
-      var filePath = root.localFilePath(reciter.name, root.pendingDeleteSurahNum)
-      if (filePath.indexOf(baseDir + "/") !== 0) {
-        root.showStatusModal("Delete Failed", "Refusing to delete outside the download directory.")
-        return
-      }
-      deleteProcess.command = ["rm", "-f", "--", filePath]
+      var rec = root.ownedRecordForCurrentLibrary(reciter.id, root.pendingDeleteSurahNum)
+      if (rec) records.push(rec)
     }
+    if (records.length === 0) {
+      root.showStatusModal("Delete Failed", "No plugin-recorded download was found for this selection.")
+      return
+    }
+
+    deleteProcess.reciterId = reciter.id
+    deleteProcess.surahNum = root.pendingDeleteSurahNum
+    deleteProcess.isBulk = root.pendingDeleteIsBulk
+    deleteProcess.records = records
+    deleteProcess.command = root.buildDeleteCommand(root.canonicalSaveLocation, reciter.name, records)
     deleteProcess.running = true
   }
 
@@ -763,69 +1056,41 @@ BarWidget {
     }
   }
 
-  // --- Static Processes used for atomic publish / temp cleanup ---
-  Process {
-    id: publishProcess
-    property string tmpFile: ""
-    property string destFile: ""
-    property int surahNum: 0
-    property string reciterId: ""
-    property bool isBulk: false
-    onExited: function(exitCode) {
-      var reciter = QuranData.getReciter(reciterId)
-      root.isPublishing = false
-      if (exitCode === 0) {
-        if (isBulk) {
-          root.pendingBulkDone += 1
-        } else {
-          root.showStatusModal("Downloaded",
-            "Downloaded Surah " + QuranData.getSurah(surahNum).name + " - " + reciter.name + ".")
-          root.refreshInstalledFiles()
-        }
-      } else {
-        if (!isBulk) {
-          root.showStatusModal("Download Failed", "Could not finalize the downloaded file.")
-        }
-      }
-      if (isBulk) {
-        root.downloadNextInBulkQueue()
-      }
-    }
-  }
-
-  Process {
-    id: cleanupProcess
-    property string tmpFile: ""
-  }
-
-  // --- Download Process (single surah) ---
+  // --- Download Process (single surah, staged and published atomically) ---
   Process {
     id: downloadProcess
-    onExited: function(exitCode, exitStatus) {
+    property string reciterId: ""
+    property int surahNum: 0
+    property string baseLocation: ""
+    stdout: StdioCollector {
+      id: downloadStdout
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
       root.isDownloading = false
-      var reciter = QuranData.getReciter(root.pendingDownloadReciterId || root.currentReciterId)
-      var tmp = root.tmpPathFor(reciter.name, root.pendingDownloadSurah)
-      var dest = root.localFilePath(reciter.name, root.pendingDownloadSurah)
-      if (exitCode === 0) {
-        root.isPublishing = true
-        publishProcess.tmpFile = tmp
-        publishProcess.destFile = dest
-        publishProcess.surahNum = root.pendingDownloadSurah
-        publishProcess.reciterId = reciter.id
-        publishProcess.isBulk = false
-        publishProcess.command = root.publishTemp(tmp, dest)
-        publishProcess.running = true
-      } else {
-        cleanupProcess.tmpFile = tmp
-        cleanupProcess.command = ["rm", "-f", "--", tmp]
-        cleanupProcess.running = true
+      var reciter = root.findExactReciter(downloadProcess.reciterId)
+      if (!reciter) {
         root.showStatusModal("Download Failed", "Failed to download the selected surah.")
+        return
       }
+      if (exitCode === 0) {
+        var rec = root.recordPublishedDownload(reciter.id, downloadProcess.surahNum, downloadStdout.text)
+        if (rec) {
+          if (downloadProcess.baseLocation === String(root.saveLocation)) {
+            root.canonicalSaveLocation = rec.libraryRoot
+          }
+          root.showStatusModal("Downloaded",
+            "Downloaded Surah " + QuranData.getSurah(downloadProcess.surahNum).name + " - " + reciter.name + ".")
+          root.refreshInstalledFiles()
+          return
+        }
+      }
+      root.showStatusModal("Download Failed", "Failed to download the selected surah.")
     }
   }
 
   function requestDownload(surahNum, reciterId) {
-    var reciter = QuranData.getReciter(reciterId || root.currentReciterId)
+    var reciter = root.findExactReciter(reciterId || root.currentReciterId)
     if (!reciter || !reciter.specifier) return
     var cacheKey = reciter.id + "/" + surahNum
     root.pendingDownloadReciterId = reciter.id
@@ -847,65 +1112,62 @@ BarWidget {
   }
 
   function startDownload() {
-    var reciter = QuranData.getReciter(root.pendingDownloadReciterId || root.currentReciterId)
+    if (downloadProcess.running) return
+    var reciter = root.findExactReciter(root.pendingDownloadReciterId || root.currentReciterId)
     if (!reciter || !reciter.specifier) return
-    var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, root.pendingDownloadSurah, reciter)
-    var tmp = root.tmpPathFor(reciter.name, root.pendingDownloadSurah)
+    var surahNum = root.pendingDownloadSurah
+    var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, surahNum, reciter)
+    var base = String(root.saveLocation)
+    downloadProcess.reciterId = reciter.id
+    downloadProcess.surahNum = surahNum
+    downloadProcess.baseLocation = base
     root.downloadConfirmOpen = false
     root.isDownloading = true
     root.showStatusModal("Downloading",
-      "Downloading Surah " + QuranData.getSurah(root.pendingDownloadSurah).name + " - " + reciter.name + "...")
-    // Bounded transfer: 10 min max, 50 MB max, write to private temp
-    downloadProcess.command = ["curl", "-fSL", "--create-dirs",
-      "--max-time", "600", "--max-filesize", "52428800",
-      "-o", tmp, url]
+      "Downloading Surah " + QuranData.getSurah(surahNum).name + " - " + reciter.name + "...")
+    downloadProcess.command = root.buildDownloadCommand(base, reciter.name, surahNum, url)
     downloadProcess.running = true
   }
 
   // --- Bulk Download All Surahs for a Reciter ---
   Process {
     id: bulkDownloadProcess
+    property string reciterId: ""
+    property int surahNum: 0
+    property string baseLocation: ""
+    stdout: StdioCollector {
+      id: bulkDownloadStdout
+      waitForEnd: true
+    }
     onExited: function(exitCode) {
-      var reciter = QuranData.getReciter(root.pendingBulkReciterId)
-      var surahNum = root.pendingBulkCurrentSurah
-      var tmp = root.tmpPathFor(reciter.name, surahNum)
-      var dest = root.localFilePath(reciter.name, surahNum)
-
+      var reciter = root.findExactReciter(bulkDownloadProcess.reciterId)
+      var rec = null
+      if (exitCode === 0 && reciter) {
+        rec = root.recordPublishedDownload(reciter.id, bulkDownloadProcess.surahNum, bulkDownloadStdout.text)
+        if (rec && bulkDownloadProcess.baseLocation === String(root.saveLocation)) {
+          root.canonicalSaveLocation = rec.libraryRoot
+        }
+      }
       if (root.bulkCancelRequested) {
-        // Download was aborted by user; clean up temp and stop queue
-        cleanupProcess.tmpFile = tmp
-        cleanupProcess.command = ["rm", "-f", "--", tmp]
-        cleanupProcess.running = true
         root.isBulkDownloading = false
         root.bulkCancelRequested = false
         root.bulkRunningInBackground = false
         root.bulkQueue = []
         root.showStatusModal("Download Cancelled",
-          "Stopped bulk download for " + reciter.name + ".")
-        root.refreshInstalledFiles()
+          "Stopped bulk download for " + (reciter ? reciter.name : "reciter") + ".")
+        if (rec) {
+          root.pendingBulkDone += 1
+          root.refreshInstalledFiles()
+        }
         return
       }
-
-      if (exitCode === 0) {
-        root.isPublishing = true
-        publishProcess.tmpFile = tmp
-        publishProcess.destFile = dest
-        publishProcess.surahNum = surahNum
-        publishProcess.reciterId = reciter.id
-        publishProcess.isBulk = true
-        publishProcess.command = root.publishTemp(tmp, dest)
-        publishProcess.running = true
-      } else {
-        cleanupProcess.tmpFile = tmp
-        cleanupProcess.command = ["rm", "-f", "--", tmp]
-        cleanupProcess.running = true
-        root.downloadNextInBulkQueue()
-      }
+      if (rec) root.pendingBulkDone += 1
+      root.downloadNextInBulkQueue()
     }
   }
 
   function requestBulkDownload(reciterId) {
-    var reciter = QuranData.getReciter(reciterId)
+    var reciter = root.findExactReciter(reciterId)
     if (!reciter || !reciter.specifier) return
     var missing = []
     for (var s = 1; s <= 114; s++) {
@@ -942,33 +1204,37 @@ BarWidget {
       root.bulkCancelRequested = false
       root.bulkRunningInBackground = false
       root.bulkQueue = []
-      var cr = QuranData.getReciter(root.pendingBulkReciterId)
-      root.showStatusModal("Download Cancelled", "Stopped bulk download for " + cr.name + ".")
+      var cr = root.findExactReciter(root.pendingBulkReciterId)
+      root.showStatusModal("Download Cancelled", "Stopped bulk download for " + (cr ? cr.name : "reciter") + ".")
       root.refreshInstalledFiles()
       return
     }
     if (!root.bulkQueue || root.bulkQueue.length === 0) {
       root.isBulkDownloading = false
       root.bulkRunningInBackground = false
-      var r = QuranData.getReciter(root.pendingBulkReciterId)
-      root.showStatusModal("Download Complete", "Finished downloading " + r.name + ".")
+      var r = root.findExactReciter(root.pendingBulkReciterId)
+      root.showStatusModal("Download Complete", "Finished downloading " + (r ? r.name : "reciter") + ".")
       root.refreshInstalledFiles()
       return
     }
-    // Avoid overlapping curl with an in-flight publish/cleanup
-    if (root.isPublishing || bulkDownloadProcess.running) return
+    if (bulkDownloadProcess.running) return
     var nextSurah = root.bulkQueue.shift()
     root.pendingBulkCurrentSurah = nextSurah
-    var reciter = QuranData.getReciter(root.pendingBulkReciterId)
+    var reciter = root.findExactReciter(root.pendingBulkReciterId)
+    if (!reciter || !reciter.specifier) {
+      root.downloadNextInBulkQueue()
+      return
+    }
     var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, nextSurah, reciter)
-    var tmp = root.tmpPathFor(reciter.name, nextSurah)
+    var base = String(root.saveLocation)
     if (!root.bulkRunningInBackground) {
       root.showStatusModal("Downloading",
         "Downloading " + reciter.name + " (" + (root.pendingBulkDone + 1) + "/" + root.pendingBulkTotal + ")...")
     }
-    bulkDownloadProcess.command = ["curl", "-fSL", "--create-dirs",
-      "--max-time", "600", "--max-filesize", "52428800",
-      "-o", tmp, url]
+    bulkDownloadProcess.reciterId = reciter.id
+    bulkDownloadProcess.surahNum = nextSurah
+    bulkDownloadProcess.baseLocation = base
+    bulkDownloadProcess.command = root.buildDownloadCommand(base, reciter.name, nextSurah, url)
     bulkDownloadProcess.running = true
   }
 
@@ -1650,6 +1916,9 @@ BarWidget {
                 ? root.isSurahInstalled(itemReciterId, itemSurahNum)
                 : !!root.reciterHasInstalled[modelData.id]
               readonly property bool allInstalled: isReciterTab ? root.areAllSurahsInstalled(modelData.id) : false
+              readonly property bool ownedHere: (isSurahTab || isFavTab)
+                ? root.isSurahOwned(itemReciterId, itemSurahNum)
+                : root.hasOwnedForReciter(modelData.id)
               readonly property bool starred: (isSurahTab || isFavTab)
                 ? root.isFavorite(itemReciterId, itemSurahNum)
                 : root.isFavoriteReciter(modelData.id)
@@ -1740,9 +2009,9 @@ BarWidget {
                   }
                 }
 
-                // Delete button (single surah when installed, or entire reciter when all surahs installed)
+                // Delete button (only for files recorded as downloaded by this plugin)
                 Button {
-                  visible: ((isSurahTab || isFavTab) && installed && itemReciterId !== "") || (isReciterTab && allInstalled)
+                  visible: ((isSurahTab || isFavTab) && installed && ownedHere && itemReciterId !== "") || (isReciterTab && allInstalled && ownedHere)
                   text: "󰩹"
                   opacity: 0.78
                   onClicked: {
@@ -2383,7 +2652,7 @@ BarWidget {
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             text: root.pendingDeleteIsBulk
-              ? ("Removes downloaded plugin files under: " + root.localReciterDirPath(QuranData.getReciter(root.pendingDeleteReciterId).name))
+              ? ("Removes plugin-recorded downloads for " + QuranData.getReciter(root.pendingDeleteReciterId).name + " only.")
               : ("Removes: " + root.localFilePath(QuranData.getReciter(root.pendingDeleteReciterId).name, root.pendingDeleteSurahNum))
             color: Commons.Color.popups.text
             opacity: 0.72
