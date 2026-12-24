@@ -644,7 +644,7 @@ BarWidget {
       'test ! -L "$destdir"',
       'dest="$destdir_real/$file"',
       'if [ -e "$dest" ] || [ -L "$dest" ]; then exit 20; fi',
-      'ln -- "$tmp" "$dest"',
+      'ln -T -- "$tmp" "$dest"',
       'rm -f -- "$tmp"',
       'tmp=""',
       'rmdir -- "$stage" 2>/dev/null || true',
@@ -662,7 +662,7 @@ BarWidget {
       'reciter=$2',
       'shift 2',
       'case "$reciter" in ""|"."|".."|*/*) exit 10 ;; esac',
-      'test "$#" -ge 3',
+      'test "$#" -ge 5',
       'root_real=$(realpath -e -- "$root")',
       'test "$root_real" = "$root"',
       'test -d "$root_real"',
@@ -670,7 +670,7 @@ BarWidget {
       'destdir="$root_real/$reciter"',
       'if [ -L "$destdir" ]; then exit 30; fi',
       'if [ ! -e "$destdir" ]; then',
-      '  skipped=$(($# / 3))',
+      '  skipped=$(($# / 5))',
       '  printf "done\\t%s\\t%s\\n" "0" "$skipped"',
       '  exit 0',
       'fi',
@@ -680,7 +680,7 @@ BarWidget {
       'removed=0',
       'skipped=0',
       'while [ "$#" -gt 0 ]; do',
-      '  rel=$1; dev=$2; ino=$3; shift 3',
+      '  rel=$1; dev=$2; ino=$3; size=$4; mtime=$5; shift 5',
       '  case "$rel" in',
       '    "$reciter"/[0-9][0-9][0-9].mp3) ;;',
       '    *) skipped=$((skipped + 1)); continue ;;',
@@ -692,8 +692,8 @@ BarWidget {
       '  fi',
       '  dest_real=$(realpath -e -- "$dest" 2>/dev/null) || { skipped=$((skipped + 1)); continue; }',
       '  if [ "$dest_real" != "$dest" ]; then skipped=$((skipped + 1)); continue; fi',
-      '  cur=$(stat -c "%d %i" -- "$dest" 2>/dev/null) || { skipped=$((skipped + 1)); continue; }',
-      '  if [ "$cur" != "$dev $ino" ]; then skipped=$((skipped + 1)); continue; fi',
+      '  cur=$(stat -c "%d %i %s %Y" -- "$dest" 2>/dev/null) || { skipped=$((skipped + 1)); continue; }',
+      '  if [ "$cur" != "$dev $ino $size $mtime" ]; then skipped=$((skipped + 1)); continue; fi',
       '  rm -f -- "$dest"',
       '  removed=$((removed + 1))',
       '  printf "removed\\t%s\\n" "$rel"',
@@ -703,7 +703,7 @@ BarWidget {
     ].join("\n")
     var args = ["sh", "-c", script, "_", String(libraryRoot), String(reciterName)]
     for (var i = 0; i < records.length; i++) {
-      args.push(String(records[i].relativePath), String(records[i].dev), String(records[i].ino))
+      args.push(String(records[i].relativePath), String(records[i].dev), String(records[i].ino), String(records[i].size), String(records[i].mtime))
     }
     return args
   }
