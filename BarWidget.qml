@@ -2168,8 +2168,7 @@ BarWidget {
           // Empty state for Reciters / Favorites
           Text {
             Layout.fillWidth: true
-            Layout.topMargin: 16
-            Layout.bottomMargin: 16
+            Layout.preferredHeight: Style.space(200)
             visible: browseList.count === 0
             textFormat: Text.PlainText
             text: root.browseTab === "favorites"
@@ -2180,6 +2179,7 @@ BarWidget {
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
           }
 
           // Scrollable List (cached model)
@@ -2187,6 +2187,7 @@ BarWidget {
             id: browseList
             Layout.fillWidth: true
             Layout.preferredHeight: Style.space(200)
+            visible: count > 0
             clip: true
             spacing: Style.space(2)
             model: root.browseListModel
@@ -2660,6 +2661,16 @@ BarWidget {
             font.pixelSize: Style.font.caption
           }
 
+          // Switch {
+          //   checked: root.autoPlayNext
+          //   onToggled: {
+          //     root.autoPlayNext = checked
+          //     root.saveState()
+          //   }
+          //   HoverHandler {
+          //     cursorShape: Qt.PointingHandCursor
+          //   }
+          // }
           ToggleSwitch {
               checked: root.autoPlayNext
               onToggled: {
