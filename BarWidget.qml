@@ -57,6 +57,12 @@ BarWidget {
   property bool isDownloading: false
   property var dismissedPartialNotes: ({})
 
+  // --- Bulk Download Control State ---
+  property bool bulkCancelRequested: false
+  property bool bulkRunningInBackground: false
+  property bool isPublishing: false
+  property int pendingBulkCurrentSurah: 0
+
   // --- Delete Confirmation & Status Notification Modal State ---
   property bool deleteConfirmOpen: false
   property bool pendingDeleteIsBulk: false
@@ -88,11 +94,13 @@ BarWidget {
   property var cachedTopReciters: []
   property string cachedTodayKey: ""
 
+  readonly property bool playerReady: !root.seekPending && player.duration > 0
   readonly property var currentReciter: QuranData.getReciter(root.currentReciterId)
   readonly property var browsedReciter: QuranData.getReciter(root.browseReciterId || root.currentReciterId)
   readonly property var currentSurah: QuranData.getSurah(root.currentSurahNum)
   readonly property bool isPlaying: player.playbackState === MediaPlayer.PlayingState
   readonly property string stateFilePath: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy/quran-audio-state.json"
+  readonly property string downloadTmpDir: String(root.saveLocation).replace(/\/+$/, "") + "/.quran-tmp"
 
   function close() {
     root.popupOpen = false
@@ -416,6 +424,17 @@ BarWidget {
     return cleanDir + "/" + reciterName
   }
 
+  function tmpPathFor(reciterName, surahNum) {
+    var safeName = String(reciterName).replace(/[^A-Za-z0-9._-]/g, "_")
+    return root.downloadTmpDir + "/" + safeName + "-" + QuranData.padSurah(surahNum) + ".part"
+  }
+
+  function publishTemp(tmpFile, destFile) {
+    // Ensure destination dir exists, then atomic rename on same filesystem
+    var cmd = 'mkdir -p -- "$(dirname "$2")" && mv -f -- "$1" "$2"'
+    return ["sh", "-c", cmd, "_", tmpFile, destFile]
+  }
+
   // --- Delete Downloaded File / Reciter Directory ---
   Process {
     id: deleteProcess
@@ -431,7 +450,7 @@ BarWidget {
               root.savedPositionMs = 0
             }
           }
-          root.showStatusModal("Deleted", "Deleted all downloaded surahs for " + r.name + ".")
+          root.showStatusModal("Deleted", "Deleted downloaded surahs for " + r.name + ".")
         } else {
           if (root.currentReciterId === root.pendingDeleteReciterId && root.currentSurahNum === root.pendingDeleteSurahNum) {
             var singleSrc = String(player.source)
@@ -473,12 +492,39 @@ BarWidget {
     root.deleteConfirmOpen = false
     if (!reciter || !reciter.name) return
     if (deleteProcess.running) deleteProcess.running = false
+
+    var baseDir = String(root.saveLocation).replace(/\/+$/, "")
+    var reciterDir = baseDir + "/" + reciter.name
+
+    // Safety: ensure the target directory is inside saveLocation
+    if (reciterDir.indexOf(baseDir + "/") !== 0
+        || reciter.name.indexOf("/") !== -1
+        || reciter.name.indexOf("..") !== -1) {
+      root.showStatusModal("Delete Failed", "Refusing to delete outside the download directory.")
+      return
+    }
+
     if (root.pendingDeleteIsBulk) {
-      var dirPath = root.localReciterDirPath(reciter.name)
-      deleteProcess.command = ["rm", "-rf", dirPath]
+      // Only remove plugin-owned files: NNN.mp3 for available surahs
+      var files = []
+      var expected = Array.isArray(reciter.availableSurahs)
+        ? reciter.availableSurahs
+        : (function() { var a = []; for (var i = 1; i <= 114; i++) a.push(i); return a })()
+      for (var i = 0; i < expected.length; i++) {
+        files.push(reciterDir + "/" + QuranData.padSurah(expected[i]) + ".mp3")
+      }
+      // rm -f each owned file, then rmdir only if empty (never -rf the dir)
+      deleteProcess.command = ["sh", "-c",
+        'for f in "$@"; do rm -f -- "$f"; done; rmdir -- "$0" 2>/dev/null || true',
+        reciterDir
+      ].concat(files)
     } else {
       var filePath = root.localFilePath(reciter.name, root.pendingDeleteSurahNum)
-      deleteProcess.command = ["rm", "-f", filePath]
+      if (filePath.indexOf(baseDir + "/") !== 0) {
+        root.showStatusModal("Delete Failed", "Refusing to delete outside the download directory.")
+        return
+      }
+      deleteProcess.command = ["rm", "-f", "--", filePath]
     }
     deleteProcess.running = true
   }
@@ -519,9 +565,10 @@ BarWidget {
     onMediaStatusChanged: {
       if ((player.mediaStatus === MediaPlayer.LoadedMedia || player.mediaStatus === MediaPlayer.BufferedMedia)
           && root.pendingSeekMs >= 0) {
-        var target = root.pendingSeekMs
-        root.pendingSeekMs = -1
+        const target = root.pendingSeekMs
         if (target > 0) player.position = target
+        root.pendingSeekMs = -1
+        root.seekPending = false
       }
       if (player.mediaStatus === MediaPlayer.EndOfMedia) {
         if (root.repeatMode === "once") {
@@ -565,6 +612,8 @@ BarWidget {
     }
   }
 
+  property bool seekPending: false
+
   function playSurah(surahNum, reciterId, resumePosMs) {
     // Stop any currently playing audio first to prevent overlapping
     player.stop()
@@ -587,6 +636,7 @@ BarWidget {
       : QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, root.currentSurahNum, reciter)
 
     root.pendingSeekMs = (resumePosMs && resumePosMs > 0) ? resumePosMs : -1
+    root.seekPending = root.pendingSeekMs > 0
     player.source = src
     player.play()
     root.saveState()
@@ -713,17 +763,62 @@ BarWidget {
     }
   }
 
-  // --- Download Process ---
+  // --- Static Processes used for atomic publish / temp cleanup ---
+  Process {
+    id: publishProcess
+    property string tmpFile: ""
+    property string destFile: ""
+    property int surahNum: 0
+    property string reciterId: ""
+    property bool isBulk: false
+    onExited: function(exitCode) {
+      var reciter = QuranData.getReciter(reciterId)
+      root.isPublishing = false
+      if (exitCode === 0) {
+        if (isBulk) {
+          root.pendingBulkDone += 1
+        } else {
+          root.showStatusModal("Downloaded",
+            "Downloaded Surah " + QuranData.getSurah(surahNum).name + " - " + reciter.name + ".")
+          root.refreshInstalledFiles()
+        }
+      } else {
+        if (!isBulk) {
+          root.showStatusModal("Download Failed", "Could not finalize the downloaded file.")
+        }
+      }
+      if (isBulk) {
+        root.downloadNextInBulkQueue()
+      }
+    }
+  }
+
+  Process {
+    id: cleanupProcess
+    property string tmpFile: ""
+  }
+
+  // --- Download Process (single surah) ---
   Process {
     id: downloadProcess
     onExited: function(exitCode, exitStatus) {
       root.isDownloading = false
+      var reciter = QuranData.getReciter(root.pendingDownloadReciterId || root.currentReciterId)
+      var tmp = root.tmpPathFor(reciter.name, root.pendingDownloadSurah)
+      var dest = root.localFilePath(reciter.name, root.pendingDownloadSurah)
       if (exitCode === 0) {
-        var sName = QuranData.getSurah(root.pendingDownloadSurah).name
-        var rName = QuranData.getReciter(root.pendingDownloadReciterId || root.currentReciterId).name
-        root.showStatusModal("Downloaded", "Downloaded Surah " + sName + " - " + rName + ".")
-        root.refreshInstalledFiles()
+        root.isPublishing = true
+        publishProcess.tmpFile = tmp
+        publishProcess.destFile = dest
+        publishProcess.surahNum = root.pendingDownloadSurah
+        publishProcess.reciterId = reciter.id
+        publishProcess.isBulk = false
+        publishProcess.command = root.publishTemp(tmp, dest)
+        publishProcess.running = true
       } else {
+        cleanupProcess.tmpFile = tmp
+        cleanupProcess.command = ["rm", "-f", "--", tmp]
+        cleanupProcess.running = true
         root.showStatusModal("Download Failed", "Failed to download the selected surah.")
       }
     }
@@ -755,11 +850,15 @@ BarWidget {
     var reciter = QuranData.getReciter(root.pendingDownloadReciterId || root.currentReciterId)
     if (!reciter || !reciter.specifier) return
     var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, root.pendingDownloadSurah, reciter)
-    var dest = root.localFilePath(reciter.name, root.pendingDownloadSurah)
+    var tmp = root.tmpPathFor(reciter.name, root.pendingDownloadSurah)
     root.downloadConfirmOpen = false
     root.isDownloading = true
-    root.showStatusModal("Downloading", "Downloading Surah " + QuranData.getSurah(root.pendingDownloadSurah).name + " - " + reciter.name + "...")
-    downloadProcess.command = ["curl", "-fSL", "--create-dirs", "-o", dest, url]
+    root.showStatusModal("Downloading",
+      "Downloading Surah " + QuranData.getSurah(root.pendingDownloadSurah).name + " - " + reciter.name + "...")
+    // Bounded transfer: 10 min max, 50 MB max, write to private temp
+    downloadProcess.command = ["curl", "-fSL", "--create-dirs",
+      "--max-time", "600", "--max-filesize", "52428800",
+      "-o", tmp, url]
     downloadProcess.running = true
   }
 
@@ -767,11 +866,41 @@ BarWidget {
   Process {
     id: bulkDownloadProcess
     onExited: function(exitCode) {
-      root.pendingBulkDone += 1
-      if (exitCode === 0) {
+      var reciter = QuranData.getReciter(root.pendingBulkReciterId)
+      var surahNum = root.pendingBulkCurrentSurah
+      var tmp = root.tmpPathFor(reciter.name, surahNum)
+      var dest = root.localFilePath(reciter.name, surahNum)
+
+      if (root.bulkCancelRequested) {
+        // Download was aborted by user; clean up temp and stop queue
+        cleanupProcess.tmpFile = tmp
+        cleanupProcess.command = ["rm", "-f", "--", tmp]
+        cleanupProcess.running = true
+        root.isBulkDownloading = false
+        root.bulkCancelRequested = false
+        root.bulkRunningInBackground = false
+        root.bulkQueue = []
+        root.showStatusModal("Download Cancelled",
+          "Stopped bulk download for " + reciter.name + ".")
         root.refreshInstalledFiles()
+        return
       }
-      root.downloadNextInBulkQueue()
+
+      if (exitCode === 0) {
+        root.isPublishing = true
+        publishProcess.tmpFile = tmp
+        publishProcess.destFile = dest
+        publishProcess.surahNum = surahNum
+        publishProcess.reciterId = reciter.id
+        publishProcess.isBulk = true
+        publishProcess.command = root.publishTemp(tmp, dest)
+        publishProcess.running = true
+      } else {
+        cleanupProcess.tmpFile = tmp
+        cleanupProcess.command = ["rm", "-f", "--", tmp]
+        cleanupProcess.running = true
+        root.downloadNextInBulkQueue()
+      }
     }
   }
 
@@ -797,23 +926,49 @@ BarWidget {
   function startBulkDownload() {
     root.bulkDownloadConfirmOpen = false
     root.isBulkDownloading = true
+    root.bulkCancelRequested = false
+    root.bulkRunningInBackground = false
     root.downloadNextInBulkQueue()
   }
 
+  function cancelBulkDownload() {
+    root.bulkCancelRequested = true
+    if (bulkDownloadProcess.running) bulkDownloadProcess.running = false
+  }
+
   function downloadNextInBulkQueue() {
+    if (root.bulkCancelRequested) {
+      root.isBulkDownloading = false
+      root.bulkCancelRequested = false
+      root.bulkRunningInBackground = false
+      root.bulkQueue = []
+      var cr = QuranData.getReciter(root.pendingBulkReciterId)
+      root.showStatusModal("Download Cancelled", "Stopped bulk download for " + cr.name + ".")
+      root.refreshInstalledFiles()
+      return
+    }
     if (!root.bulkQueue || root.bulkQueue.length === 0) {
       root.isBulkDownloading = false
+      root.bulkRunningInBackground = false
       var r = QuranData.getReciter(root.pendingBulkReciterId)
       root.showStatusModal("Download Complete", "Finished downloading " + r.name + ".")
       root.refreshInstalledFiles()
       return
     }
+    // Avoid overlapping curl with an in-flight publish/cleanup
+    if (root.isPublishing || bulkDownloadProcess.running) return
     var nextSurah = root.bulkQueue.shift()
+    root.pendingBulkCurrentSurah = nextSurah
     var reciter = QuranData.getReciter(root.pendingBulkReciterId)
     var url = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, nextSurah, reciter)
-    var dest = root.localFilePath(reciter.name, nextSurah)
-    root.showStatusModal("Downloading", "Downloading " + reciter.name + " (" + (root.pendingBulkDone + 1) + "/" + root.pendingBulkTotal + ")...")
-    bulkDownloadProcess.command = ["curl", "-fSL", "--create-dirs", "-o", dest, url]
+    var tmp = root.tmpPathFor(reciter.name, nextSurah)
+    if (!root.bulkRunningInBackground) {
+      root.showStatusModal("Downloading",
+        "Downloading " + reciter.name + " (" + (root.pendingBulkDone + 1) + "/" + root.pendingBulkTotal + ")...")
+    }
+    bulkDownloadProcess.command = ["curl", "-fSL", "--create-dirs",
+      "--max-time", "600", "--max-filesize", "52428800",
+      "-o", tmp, url]
     bulkDownloadProcess.running = true
   }
 
@@ -888,10 +1043,16 @@ BarWidget {
     fixedWidth: root.vertical ? root.barSize : Style.bar.iconSlot
     fixedHeight: root.vertical ? Style.bar.iconSlot : root.barSize
     active: root.isPlaying
-    tooltipText: root.currentSurah.name + " — " + root.currentReciter.name
+    tooltipText: root.isBulkDownloading
+      ? ("Downloading " + QuranData.getReciter(root.pendingBulkReciterId).name
+         + " (" + root.pendingBulkDone + "/" + root.pendingBulkTotal + ")")
+      : (root.currentSurah.name + " — " + root.currentReciter.name)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
         root.togglePlayStop()
+      } else if (root.isBulkDownloading && root.bulkRunningInBackground) {
+        // Bring the bulk progress modal back into view
+        root.bulkRunningInBackground = false
       } else {
         root.popupOpen = !root.popupOpen
       }
@@ -1175,7 +1336,7 @@ BarWidget {
           Layout.fillWidth: true
           Text {
             textFormat: Text.PlainText
-            text: root.formatTime(seekSlider.pressed ? seekSlider.value : (root.isPlaying ? player.position : root.savedPositionMs))
+            text: root.formatTime(seekSlider.pressed ? seekSlider.value : (root.isPlaying && root.playerReady ? player.position : root.savedPositionMs))
             color: Commons.Color.popups.text
             opacity: 0.65
             font.family: Style.font.family
@@ -1200,7 +1361,7 @@ BarWidget {
           enabled: player.duration > 0
           from: 0
           to: player.duration > 0 ? player.duration : 1
-          value: seekSlider.pressed ? seekSlider.value : (root.isPlaying ? player.position : Math.min(root.savedPositionMs, to))
+          value: seekSlider.pressed ? seekSlider.value : (root.isPlaying && root.playerReady ? player.position : Math.min(root.savedPositionMs, to))
 
           onMoved: {
             if (root.isPlaying) {
@@ -2099,6 +2260,77 @@ BarWidget {
       }
     }
 
+    // Bulk Download In-Progress Modal (Cancel / Run in background)
+    Rectangle {
+      id: bulkProgressOverlay
+      anchors.fill: parent
+      z: 24
+      visible: root.isBulkDownloading && !root.bulkRunningInBackground
+      color: Qt.rgba(0, 0, 0, 0.55)
+      radius: Style.cornerRadius
+
+      MouseArea {
+        anchors.fill: parent
+        // Do not dismiss on outside click while downloading
+      }
+
+      Rectangle {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - Style.space(16), Style.space(280))
+        implicitHeight: bulkProgressCol.implicitHeight + Style.space(20)
+        color: Commons.Color.popups.background
+        border.width: 1
+        border.color: Commons.Color.popups.border
+        radius: Style.cornerRadius
+
+        MouseArea {
+          anchors.fill: parent
+          // Swallow clicks inside modal card
+        }
+
+        ColumnLayout {
+          id: bulkProgressCol
+          anchors.fill: parent
+          anchors.margins: Style.space(10)
+          spacing: Style.space(8)
+
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: "Downloading " + QuranData.getReciter(root.pendingBulkReciterId).name
+            color: Commons.Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: (root.pendingBulkDone + 1) + " / " + root.pendingBulkTotal + " surahs"
+            color: Commons.Color.popups.text
+            opacity: 0.8
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          RowLayout {
+            Layout.alignment: Qt.AlignRight
+            spacing: Style.space(8)
+            Button {
+              text: "Cancel"
+              onClicked: root.cancelBulkDownload()
+            }
+            Button {
+              text: "Run in background"
+              onClicked: root.bulkRunningInBackground = true
+            }
+          }
+        }
+      }
+    }
+
     // Delete Confirmation Popup Overlay (Single Surah or Full Reciter)
     Rectangle {
       id: deleteModalOverlay
@@ -2151,7 +2383,7 @@ BarWidget {
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             text: root.pendingDeleteIsBulk
-              ? ("Removes: " + root.localReciterDirPath(QuranData.getReciter(root.pendingDeleteReciterId).name))
+              ? ("Removes downloaded plugin files under: " + root.localReciterDirPath(QuranData.getReciter(root.pendingDeleteReciterId).name))
               : ("Removes: " + root.localFilePath(QuranData.getReciter(root.pendingDeleteReciterId).name, root.pendingDeleteSurahNum))
             color: Commons.Color.popups.text
             opacity: 0.72
@@ -2175,12 +2407,12 @@ BarWidget {
       }
     }
 
-    // Status Notification Popup Overlay (replaces inline status text)
+    // Status Notification Popup Overlay
     Rectangle {
       id: statusModalOverlay
       anchors.fill: parent
       z: 23
-      visible: root.statusModalOpen
+      visible: root.statusModalOpen && !(root.isBulkDownloading && !root.bulkRunningInBackground)
       color: Qt.rgba(0, 0, 0, 0.55)
       radius: Style.cornerRadius
 
