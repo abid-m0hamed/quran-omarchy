@@ -174,6 +174,8 @@ var RECITERS = [
   }
 ];
 
+var NO_OF_SURAHS = 114;
+
 var SURAHS = [
   { number: 1, name: "Al-Fatihah", ayahs: 7 },
   { number: 2, name: "Al-Baqarah", ayahs: 286 },

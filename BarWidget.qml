@@ -23,6 +23,7 @@ BarWidget {
   property int pendingSeekMs: -1
   property string repeatMode: "none" // "none", "once", "multiple"
   property bool seekInProgress: false
+  property double seekStartedAt: 0
   property int seekTargetMs: -1
   property int seekSettleTicks: 0
   property int seekStallTicks: 0
@@ -66,6 +67,7 @@ BarWidget {
   property bool bulkCancelRequested: false
   property bool bulkRunningInBackground: false
   property int pendingBulkCurrentSurah: 0
+  property var bulkFailures: []
 
   // --- Delete Confirmation & Status Notification Modal State ---
   property bool deleteConfirmOpen: false
@@ -111,6 +113,8 @@ BarWidget {
     || player.mediaStatus === MediaPlayer.BufferingMedia
     || player.mediaStatus === MediaPlayer.StalledMedia
   readonly property bool isSeekFetching: root.seekInProgress
+  readonly property bool canStopPlayback: root.isPlaying
+    || (root.seekInProgress && root.isMediaFetching)
   readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")
   readonly property string stateFilePath: root.stateDir + "/omarchy/quran-audio-state.json"
   readonly property string libraryManifestPath: root.stateDir + "/omarchy/quran-audio-downloads.json"
@@ -560,6 +564,89 @@ BarWidget {
     }
   }
 
+  Process {
+    id: reciterScanProcess
+    property string reciterId: ""
+    property string reciterName: ""
+    property string scanLocation: ""
+    property string pendingReciterId: ""
+    onExited: function(exitCode) {
+      if (!pendingReciterId) return
+      var nextId = pendingReciterId
+      pendingReciterId = ""
+      root.startReciterScan(nextId)
+    }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var reciter = root.findExactReciter(reciterScanProcess.reciterId)
+        if (!reciter || reciter.name !== reciterScanProcess.reciterName) return
+        if (reciterScanProcess.scanLocation !== String(root.saveLocation)) return
+        var found = {}
+        var count = 0
+        var lines = this.text.split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].trim()
+          if (!line) continue
+          var baseName = line.substring(line.lastIndexOf("/") + 1)
+          var m = baseName.match(/^(\d{3})\.mp3$/)
+          if (!m) continue
+          var sNum = parseInt(m[1], 10)
+          if (!found[sNum]) {
+            found[sNum] = true
+            count += 1
+          }
+        }
+        var prefix = reciter.id + "/"
+        var nextInstalled = Object.assign({}, root.installedMap)
+        for (var key in nextInstalled) {
+          if (Object.prototype.hasOwnProperty.call(nextInstalled, key) && key.indexOf(prefix) === 0) {
+            delete nextInstalled[key]
+          }
+        }
+        for (var surahStr in found) {
+          if (Object.prototype.hasOwnProperty.call(found, surahStr)) {
+            nextInstalled[prefix + surahStr] = true
+          }
+        }
+        var nextHas = Object.assign({}, root.reciterHasInstalled)
+        if (count > 0) nextHas[reciter.id] = true
+        else delete nextHas[reciter.id]
+        var nextCounts = Object.assign({}, root.reciterInstalledCount)
+        nextCounts[reciter.id] = count
+        var nextAll = Object.assign({}, root.reciterAllInstalled)
+        var expected = Array.isArray(reciter.availableSurahs) ? reciter.availableSurahs.length : 114
+        nextAll[reciter.id] = expected > 0 && count >= expected
+        root.installedMap = nextInstalled
+        root.reciterHasInstalled = nextHas
+        root.reciterInstalledCount = nextCounts
+        root.reciterAllInstalled = nextAll
+      }
+    }
+  }
+
+  function startReciterScan(reciterId) {
+    var reciter = root.findExactReciter(reciterId)
+    if (!reciter || !reciter.name) return
+    reciterScanProcess.reciterId = reciter.id
+    reciterScanProcess.reciterName = reciter.name
+    reciterScanProcess.scanLocation = String(root.saveLocation)
+    reciterScanProcess.command = [
+      "find", root.localReciterDirPath(reciter.name),
+      "-maxdepth", "1", "-type", "f", "-name", "*.mp3"
+    ]
+    reciterScanProcess.running = true
+  }
+
+  function refreshInstalledByReciter(reciterId) {
+    var reciter = root.findExactReciter(reciterId)
+    if (!reciter || !reciter.name) return
+    if (reciterScanProcess.running) {
+      reciterScanProcess.pendingReciterId = reciter.id
+      return
+    }
+    root.startReciterScan(reciter.id)
+  }
+
   function refreshInstalledFiles() {
     if (!scanProcess.running) {
       scanProcess.command = ["find", root.saveLocation, "-maxdepth", "2", "-type", "f", "-name", "*.mp3"]
@@ -635,7 +722,7 @@ BarWidget {
       'chmod 700 -- "$stage"',
       'tmp=$(mktemp -- "$stage/part.XXXXXXXXXX")',
       'chmod 600 -- "$tmp"',
-      'curl -fSL --max-time 600 --max-filesize 52428800 -o "$tmp" --url "$url"',
+      'curl -fsSL --max-time 600 --max-filesize 209715200 -o "$tmp" --url "$url"',
       'test -f "$tmp"',
       'test ! -L "$tmp"',
       'tmp_real=$(realpath -e -- "$tmp")',
@@ -662,6 +749,31 @@ BarWidget {
       'printf "%s\\n" "$base_real"'
     ].join("\n")
     return ["sh", "-c", script, "_", String(baseLocation), String(reciterName), fileName, String(url)]
+  }
+
+  function processFailureDetail(exitCode, stderrText) {
+    var raw = String(stderrText || "").trim()
+    var detail = ""
+    if (raw !== "") {
+      var lines = raw.split(/\r?\n/)
+      for (var i = lines.length - 1; i >= 0; i--) {
+        var line = lines[i].trim()
+        if (line !== "") {
+          detail = line
+          break
+        }
+      }
+    }
+    if (detail === "") {
+      if (exitCode === 10) detail = "Invalid reciter name."
+      else if (exitCode === 20) detail = "Destination file already exists."
+      else if (exitCode === 22) detail = "HTTP request failed (curl exit 22)."
+      else if (exitCode === 28) detail = "Download timed out (curl exit 28)."
+      else if (exitCode === 63) detail = "File exceeds maximum allowed size (curl exit 63)."
+      else detail = "Process exited with code " + exitCode + "."
+    }
+    if (detail.length > 200) detail = detail.slice(0, 197) + "..."
+    return "Exit " + exitCode + ": " + detail
   }
 
   function buildDeleteCommand(libraryRoot, reciterName, records) {
@@ -849,6 +961,7 @@ BarWidget {
         root.seekStallTicks = 0
         root.seekSettlePositionMs = -1
         root.seekInProgress = resumeMs > 0
+        root.seekStartedAt = resumeMs > 0 ? Date.now() : 0
         player.source = ""
         player.source = currentSrc
         player.play()
@@ -867,8 +980,12 @@ BarWidget {
     audioOutput: audioOutput
     onPlaybackStateChanged: {
       if (player.playbackState === MediaPlayer.StoppedState) {
+        if (root.seekInProgress) root.clearSeekState()
         root.saveState()
       }
+    }
+    onErrorOccurred: {
+      root.clearSeekState()
     }
     onMediaStatusChanged: {
       if ((player.mediaStatus === MediaPlayer.LoadedMedia || player.mediaStatus === MediaPlayer.BufferedMedia)
@@ -882,12 +999,17 @@ BarWidget {
           root.seekStallTicks = 0
           root.seekSettlePositionMs = -1
           root.seekInProgress = true
+          root.seekStartedAt = Date.now()
           player.position = target
         } else {
           root.seekTargetMs = -1
           root.seekStallTicks = 0
           root.seekInProgress = false
+          root.seekStartedAt = 0
         }
+      }
+      if (player.mediaStatus === MediaPlayer.InvalidMedia) {
+        root.clearSeekState()
       }
       if (player.mediaStatus === MediaPlayer.EndOfMedia && !endOfMediaTimer.running) {
         endOfMediaTimer.start()
@@ -902,12 +1024,29 @@ BarWidget {
     onTriggered: root.handleEndOfMedia()
   }
 
+  function clearSeekState() {
+    root.pendingSeekMs = -1
+    root.seekPending = false
+    root.seekTargetMs = -1
+    root.seekSettleTicks = 0
+    root.seekStallTicks = 0
+    root.seekSettlePositionMs = -1
+    root.seekStartedAt = 0
+    root.seekInProgress = false
+  }
+
   Timer {
     id: seekSettleTimer
     interval: 250
     repeat: true
     running: root.seekInProgress
     onTriggered: {
+      // Bounded timeout so a stuck fetch or non-advancing stream can never
+      // leave seek state (and Stop/Play controls) locked indefinitely.
+      if (root.seekStartedAt > 0 && Date.now() - root.seekStartedAt >= 15000) {
+        root.clearSeekState()
+        return
+      }
       if (root.isMediaFetching) {
         root.seekSettleTicks = 0
         root.seekStallTicks = 0
@@ -915,14 +1054,9 @@ BarWidget {
         return
       }
       if (player.playbackState !== MediaPlayer.PlayingState) {
-        // Never leave play/pause disabled if playback stopped or paused
-        // without a fetch still in flight.
         root.seekStallTicks += 1
         if (root.seekStallTicks >= 4) {
-          root.seekSettleTicks = 0
-          root.seekStallTicks = 0
-          root.seekTargetMs = -1
-          root.seekInProgress = false
+          root.clearSeekState()
         }
         return
       }
@@ -935,9 +1069,7 @@ BarWidget {
       root.seekSettlePositionMs = player.position
       root.seekSettleTicks += 1
       if (root.seekSettleTicks >= 2) {
-        root.seekSettleTicks = 0
-        root.seekTargetMs = -1
-        root.seekInProgress = false
+        root.clearSeekState()
       }
     }
   }
@@ -1000,6 +1132,7 @@ BarWidget {
     root.seekStallTicks = 0
     root.seekSettlePositionMs = -1
     root.seekInProgress = root.seekPending
+    root.seekStartedAt = root.seekPending ? Date.now() : 0
     player.source = src
     player.play()
     root.saveState()
@@ -1018,10 +1151,7 @@ BarWidget {
       root.pickNextSurah(true)
     } else {
       root.savedPositionMs = 0
-      root.seekTargetMs = -1
-      root.seekSettleTicks = 0
-      root.seekStallTicks = 0
-      root.seekInProgress = false
+      root.clearSeekState()
       root.saveState()
     }
   }
@@ -1034,12 +1164,17 @@ BarWidget {
   }
 
   function togglePlayStop() {
-    if (root.isSeekFetching) return
-    if (root.isPlaying) {
-      root.savedPositionMs = player.position
+    if (root.canStopPlayback) {
+      // Stop remains available during a seek/fetch; cancel the pending seek.
+      var stopPos = (root.seekInProgress && root.seekTargetMs >= 0)
+        ? root.seekTargetMs
+        : player.position
+      root.clearSeekState()
+      root.savedPositionMs = stopPos
       player.stop()
       root.saveState()
     } else {
+      if (root.isSeekFetching) return
       root.playSurah(root.currentSurahNum, root.currentReciterId, root.savedPositionMs)
     }
   }
@@ -1051,6 +1186,7 @@ BarWidget {
     root.seekStallTicks = 0
     root.seekSettlePositionMs = -1
     root.seekInProgress = true
+    root.seekStartedAt = Date.now()
     player.position = clamped
   }
 
@@ -1180,11 +1316,16 @@ BarWidget {
       id: downloadStdout
       waitForEnd: true
     }
+    stderr: StdioCollector {
+      id: downloadStderr
+      waitForEnd: true
+    }
     onExited: function(exitCode) {
       root.isDownloading = false
       var reciter = root.findExactReciter(downloadProcess.reciterId)
       if (!reciter) {
-        root.showStatusModal("Download Failed", "Failed to download the selected surah.")
+        root.showStatusModal("Download Failed",
+          "Failed to download the selected surah.\n" + root.processFailureDetail(exitCode, downloadStderr.text))
         return
       }
       if (exitCode === 0) {
@@ -1195,11 +1336,16 @@ BarWidget {
           }
           root.showStatusModal("Downloaded",
             "Downloaded Surah " + QuranData.getSurah(downloadProcess.surahNum).name + " - " + reciter.name + ".")
-          root.refreshInstalledFiles()
+          root.refreshInstalledByReciter(reciter.id)
           return
         }
       }
-      root.showStatusModal("Download Failed", "Failed to download the selected surah.")
+      var reason = exitCode === 0
+        ? "Downloaded file could not be verified."
+        : root.processFailureDetail(exitCode, downloadStderr.text)
+      root.showStatusModal("Download Failed",
+        "Failed to download Surah " + QuranData.getSurah(downloadProcess.surahNum).name
+        + " - " + reciter.name + ".\n" + reason)
     }
   }
 
@@ -1253,14 +1399,22 @@ BarWidget {
       id: bulkDownloadStdout
       waitForEnd: true
     }
+    stderr: StdioCollector {
+      id: bulkDownloadStderr
+      waitForEnd: true
+    }
     onExited: function(exitCode) {
       var reciter = root.findExactReciter(bulkDownloadProcess.reciterId)
       var rec = null
+      var failure = ""
       if (exitCode === 0 && reciter) {
         rec = root.recordPublishedDownload(reciter.id, bulkDownloadProcess.surahNum, bulkDownloadStdout.text)
         if (rec && bulkDownloadProcess.baseLocation === String(root.saveLocation)) {
           root.canonicalSaveLocation = rec.libraryRoot
         }
+        if (!rec) failure = "Exit 0: Downloaded file could not be verified."
+      } else {
+        failure = root.processFailureDetail(exitCode, bulkDownloadStderr.text)
       }
       if (root.bulkCancelRequested) {
         root.isBulkDownloading = false
@@ -1271,11 +1425,18 @@ BarWidget {
           "Stopped bulk download for " + (reciter ? reciter.name : "reciter") + ".")
         if (rec) {
           root.pendingBulkDone += 1
-          root.refreshInstalledFiles()
+          root.refreshInstalledByReciter(reciter.id)
         }
         return
       }
-      if (rec) root.pendingBulkDone += 1
+      root.pendingBulkDone += 1
+      if (!rec) {
+        var failures = root.bulkFailures.slice()
+        failures.push({ surahNum: bulkDownloadProcess.surahNum, reason: failure })
+        root.bulkFailures = failures
+      } else {
+        root.refreshInstalledByReciter(reciter.id)
+      }
       root.downloadNextInBulkQueue()
     }
   }
@@ -1296,6 +1457,7 @@ BarWidget {
     root.pendingBulkTotal = missing.length
     root.pendingBulkDone = 0
     root.bulkQueue = missing
+    root.bulkFailures = []
     root.bulkDownloadConfirmOpen = true
   }
 
@@ -1304,6 +1466,7 @@ BarWidget {
     root.isBulkDownloading = true
     root.bulkCancelRequested = false
     root.bulkRunningInBackground = false
+    root.bulkFailures = []
     root.downloadNextInBulkQueue()
   }
 
@@ -1320,15 +1483,31 @@ BarWidget {
       root.bulkQueue = []
       var cr = root.findExactReciter(root.pendingBulkReciterId)
       root.showStatusModal("Download Cancelled", "Stopped bulk download for " + (cr ? cr.name : "reciter") + ".")
-      root.refreshInstalledFiles()
+      root.refreshInstalledByReciter(root.pendingBulkReciterId)
       return
     }
     if (!root.bulkQueue || root.bulkQueue.length === 0) {
       root.isBulkDownloading = false
       root.bulkRunningInBackground = false
       var r = root.findExactReciter(root.pendingBulkReciterId)
-      root.showStatusModal("Download Complete", "Finished downloading " + (r ? r.name : "reciter") + ".")
-      root.refreshInstalledFiles()
+      var rName = r ? r.name : "reciter"
+      if (root.bulkFailures.length > 0) {
+        var errorLines = []
+        var shown = Math.min(root.bulkFailures.length, 8)
+        for (var fi = 0; fi < shown; fi++) {
+          var fail = root.bulkFailures[fi]
+          errorLines.push("- " + QuranData.getSurah(fail.surahNum).name + ": " + fail.reason)
+        }
+        if (root.bulkFailures.length > shown) {
+          errorLines.push("... and " + (root.bulkFailures.length - shown) + " more")
+        }
+        root.showStatusModal("Download Finished with Errors",
+          "Finished " + rName + " with " + root.bulkFailures.length
+          + " failed surah(s):\n" + errorLines.join("\n"))
+      } else {
+        root.showStatusModal("Download Complete", "Finished downloading " + rName + ".")
+      }
+      root.refreshInstalledByReciter(root.pendingBulkReciterId)
       return
     }
     if (bulkDownloadProcess.running) return
@@ -1343,7 +1522,7 @@ BarWidget {
     var base = String(root.saveLocation)
     if (!root.bulkRunningInBackground) {
       root.showStatusModal("Downloading",
-        "Downloading " + reciter.name + " (" + (root.pendingBulkDone + 1) + "/" + root.pendingBulkTotal + ")...")
+        "Downloading " + reciter.name + " (" + (QuranData.NO_OF_SURAHS - root.pendingBulkTotal +root.pendingBulkDone + 1) + "/" + QuranData.NO_OF_SURAHS + ")...")
     }
     bulkDownloadProcess.reciterId = reciter.id
     bulkDownloadProcess.surahNum = nextSurah
@@ -1425,7 +1604,7 @@ BarWidget {
     active: root.isPlaying
     tooltipText: root.isBulkDownloading
       ? ("Downloading " + QuranData.getReciter(root.pendingBulkReciterId).name
-         + " (" + root.pendingBulkDone + "/" + root.pendingBulkTotal + ")")
+         + " (" + QuranData.NO_OF_SURAHS - root.pendingBulkTotal + root.pendingBulkDone + "/" + QuranData.NO_OF_SURAHS + ")")
       : (root.currentSurah.name + " — " + root.currentReciter.name)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) {
@@ -1813,8 +1992,8 @@ BarWidget {
           }
 
           Button {
-            text: root.isPlaying ? "󰓛" : "󰐊"
-            enabled: !root.isSeekFetching
+            text: root.canStopPlayback ? "󰓛" : "󰐊"
+            enabled: !root.isSeekFetching || root.canStopPlayback
             onClicked: root.togglePlayStop()
           }
 
@@ -2040,6 +2219,8 @@ BarWidget {
               readonly property bool starred: (isSurahTab || isFavTab)
                 ? root.isFavorite(itemReciterId, itemSurahNum)
                 : root.isFavoriteReciter(modelData.id)
+              readonly property bool isBulkTarget: isReciterTab && root.isBulkDownloading
+                && root.pendingBulkReciterId === modelData.id
 
               color: isSelected
                 ? Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.14)
@@ -2118,12 +2299,67 @@ BarWidget {
 
                 // Download button (single surah when not installed, or bulk download for reciter when not all installed)
                 Button {
-                  visible: ((isSurahTab || isFavTab) && !installed && itemReciterId !== "") || (isReciterTab && !allInstalled)
+                  visible: !listRow.isBulkTarget && (((isSurahTab || isFavTab) && !installed && itemReciterId !== "") || (isReciterTab && !allInstalled))
                   text: "󰇚"
                   enabled: isReciterTab ? !root.isBulkDownloading : true
                   onClicked: {
                     if (isReciterTab) root.requestBulkDownload(modelData.id)
                     else root.requestDownload(itemSurahNum, itemReciterId)
+                  }
+                }
+
+                // Circular progress for the reciter currently bulk-downloading in background.
+                // Clicking it brings the download popup back with Cancel / Run in background.
+                Item {
+                  visible: listRow.isBulkTarget
+                  Layout.preferredWidth: Style.space(24)
+                  Layout.preferredHeight: Style.space(24)
+                  Layout.rightMargin: Style.space(4)
+                  Layout.leftMargin: Style.space(4)
+                  implicitWidth: Style.space(24)
+                  implicitHeight: Style.space(24)
+
+                  Canvas {
+                    id: bulkRingCanvas
+                    anchors.centerIn: parent
+                    width: Style.space(16)
+                    height: Style.space(16)
+                    antialiasing: true
+                    readonly property real progress: root.pendingBulkTotal > 0
+                      ? Math.max(0, Math.min(1, (QuranData.NO_OF_SURAHS - root.pendingBulkTotal + root.pendingBulkDone) / QuranData.NO_OF_SURAHS))
+                      : 0
+                    onProgressChanged: requestPaint()
+                    onPaint: {
+                      var ctx = getContext("2d")
+                      ctx.reset()
+                      var cx = width / 2
+                      var cy = height / 2
+                      var lineWidth = Math.max(1.5, width * 0.12)
+                      var radius = Math.min(width, height) / 2 - lineWidth / 2
+                      var col = Commons.Color.popups.text
+                      ctx.lineWidth = lineWidth
+                      ctx.lineCap = "round"
+                      ctx.strokeStyle = Qt.rgba(col.r, col.g, col.b, 0.22)
+                      ctx.beginPath()
+                      ctx.arc(cx, cy, radius, 0, Math.PI * 2)
+                      ctx.stroke()
+                      if (progress > 0) {
+                        ctx.strokeStyle = col
+                        ctx.beginPath()
+                        ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress)
+                        ctx.stroke()
+                      }
+                    }
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      root.statusModalOpen = false
+                      root.bulkRunningInBackground = false
+                    }
                   }
                 }
 
@@ -2424,15 +2660,13 @@ BarWidget {
             font.pixelSize: Style.font.caption
           }
 
-          Switch {
-            checked: root.autoPlayNext
-            onToggled: {
-              root.autoPlayNext = checked
-              root.saveState()
-            }
-            HoverHandler {
-              cursorShape: Qt.PointingHandCursor
-            }
+          ToggleSwitch {
+              checked: root.autoPlayNext
+              onToggled: {
+                  root.autoPlayNext = !root.autoPlayNext
+                  root.saveState()
+              }
+              trackHeight: 20
           }
         }
 
@@ -2489,7 +2723,7 @@ BarWidget {
       anchors.fill: parent
       z: 20
       visible: root.downloadConfirmOpen
-      color: Qt.rgba(0, 0, 0, 0.55)
+      color: Qt.rgba(0, 0, 0, 0)
       radius: Style.cornerRadius
 
       MouseArea {
@@ -2581,7 +2815,7 @@ BarWidget {
       anchors.fill: parent
       z: 21
       visible: root.bulkDownloadConfirmOpen
-      color: Qt.rgba(0, 0, 0, 0.55)
+      color: Qt.rgba(0, 0, 0, 0)
       radius: Style.cornerRadius
 
       MouseArea {
@@ -2613,7 +2847,7 @@ BarWidget {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
-            text: "Download all missing surahs for " + QuranData.getReciter(root.pendingBulkReciterId).name + "?"
+            text: "Download remaining surahs for " + QuranData.getReciter(root.pendingBulkReciterId).name + "?"
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.body
@@ -2653,7 +2887,7 @@ BarWidget {
       anchors.fill: parent
       z: 24
       visible: root.isBulkDownloading && !root.bulkRunningInBackground
-      color: Qt.rgba(0, 0, 0, 0.55)
+      color: Qt.rgba(0, 0, 0, 0)
       radius: Style.cornerRadius
 
       MouseArea {
@@ -2695,7 +2929,7 @@ BarWidget {
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: (root.pendingBulkDone + 1) + " / " + root.pendingBulkTotal + " surahs"
+            text: (QuranData.NO_OF_SURAHS - root.pendingBulkTotal +root.pendingBulkDone + 1) + " / " + QuranData.NO_OF_SURAHS + " surahs"
             color: Commons.Color.popups.text
             opacity: 0.8
             font.family: Style.font.family
@@ -2711,7 +2945,10 @@ BarWidget {
             }
             Button {
               text: "Run in background"
-              onClicked: root.bulkRunningInBackground = true
+              onClicked: {
+                root.statusModalOpen = false
+                root.bulkRunningInBackground = true
+              }
             }
           }
         }
@@ -2724,7 +2961,7 @@ BarWidget {
       anchors.fill: parent
       z: 22
       visible: root.deleteConfirmOpen
-      color: Qt.rgba(0, 0, 0, 0.55)
+      color: Qt.rgba(0, 0, 0, 0)
       radius: Style.cornerRadius
 
       MouseArea {
@@ -2799,8 +3036,8 @@ BarWidget {
       id: statusModalOverlay
       anchors.fill: parent
       z: 23
-      visible: root.statusModalOpen && !(root.isBulkDownloading && !root.bulkRunningInBackground)
-      color: Qt.rgba(0, 0, 0, 0.55)
+      visible: root.statusModalOpen && !root.isBulkDownloading
+      color: Qt.rgba(0, 0, 0, 0)
       radius: Style.cornerRadius
 
       MouseArea {
