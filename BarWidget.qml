@@ -68,6 +68,18 @@ BarWidget {
   property bool bulkRunningInBackground: false
   property int pendingBulkCurrentSurah: 0
   property var bulkFailures: []
+  property bool checkingBulkSize: false
+  property bool checkingBulkSpace: false
+  property int bulkSizeRequestId: 0
+  property var pendingBulkSizes: ({})
+  property double pendingBulkExpectedBytes: 0
+  property int pendingBulkUnknownSizes: 0
+  property double pendingBulkAvailableBytes: 0
+  property string pendingBulkError: ""
+  property double bulkDownloadedBytes: 0
+  readonly property double bulkMaxBatchBytes: 8 * 1024 * 1024 * 1024
+  readonly property double bulkMinFreeBytes: 1 * 1024 * 1024 * 1024
+  readonly property int bulkMaxFileBytes: 209715200
 
   // --- Delete Confirmation & Status Notification Modal State ---
   property bool deleteConfirmOpen: false
@@ -718,6 +730,11 @@ BarWidget {
       'base_real=$(realpath -e -- "$base")',
       'test -d "$base_real"',
       'test "$base_real" != "/"',
+      "avail_kb=$(df -Pk -- \"$base_real\" | awk 'NR==2 {print $4}') || exit 74",
+      'test -n "$avail_kb" || exit 74',
+      'min_free_kb=1048576',
+      'max_file_kb=204800',
+      'test "$avail_kb" -ge $((min_free_kb + max_file_kb)) || exit 73',
       'stage=$(mktemp -d -- "$base_real/.quran-part.XXXXXXXXXX")',
       'chmod 700 -- "$stage"',
       'tmp=$(mktemp -- "$stage/part.XXXXXXXXXX")',
@@ -770,6 +787,8 @@ BarWidget {
       else if (exitCode === 22) detail = "HTTP request failed (curl exit 22)."
       else if (exitCode === 28) detail = "Download timed out (curl exit 28)."
       else if (exitCode === 63) detail = "File exceeds maximum allowed size (curl exit 63)."
+      else if (exitCode === 73) detail = "Not enough free disk space (at least 1 GB must remain free)."
+      else if (exitCode === 74) detail = "Could not determine free disk space."
       else detail = "Process exited with code " + exitCode + "."
     }
     if (detail.length > 200) detail = detail.slice(0, 197) + "..."
@@ -1389,6 +1408,147 @@ BarWidget {
     downloadProcess.running = true
   }
 
+  // --- Bulk Size and Free-Space Checks ---
+  Process {
+    id: bulkSizeProcess
+    property int requestId: 0
+    property string reciterId: ""
+    property var surahs: []
+    property var urlSurahs: ({})
+    property int pendingRequestId: 0
+    property string pendingReciterId: ""
+    property var pendingSurahs: []
+    property var pendingUrlSurahs: ({})
+    property var pendingCommand: []
+    stdout: StdioCollector {
+      id: bulkSizeStdout
+      waitForEnd: true
+    }
+    stderr: StdioCollector {
+      id: bulkSizeStderr
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var currentId = bulkSizeProcess.requestId
+      if (currentId === root.bulkSizeRequestId && root.bulkDownloadConfirmOpen) {
+        var sizes = {}
+        var known = 0
+        var unknown = 0
+        var lines = bulkSizeStdout.text.split("\n")
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].trim()
+          if (!line) continue
+          var m = line.match(/^(\d+)\s+(\d*)\s+(\S+)$/)
+          if (!m) continue
+          var surah = bulkSizeProcess.urlSurahs[m[3]]
+          if (surah === undefined) continue
+          var code = parseInt(m[1], 10)
+          var length = m[2] ? parseInt(m[2], 10) : 0
+          sizes[surah] = (code >= 200 && code < 300 && length > 0) ? length : 0
+        }
+        for (var j = 0; j < bulkSizeProcess.surahs.length; j++) {
+          var s = bulkSizeProcess.surahs[j]
+          if (sizes[s] === undefined) sizes[s] = 0
+          if (sizes[s] > 0) known += sizes[s]
+          else unknown += 1
+        }
+        root.pendingBulkSizes = sizes
+        root.pendingBulkUnknownSizes = unknown
+        root.pendingBulkExpectedBytes = known + unknown * root.bulkMaxFileBytes
+        root.checkingBulkSize = false
+        if (root.pendingBulkExpectedBytes > root.bulkMaxBatchBytes) {
+          root.pendingBulkError = "Batch size " + QuranData.formatBytes(root.pendingBulkExpectedBytes)
+            + " exceeds the " + QuranData.formatBytes(root.bulkMaxBatchBytes) + " batch limit"
+            + (unknown > 0 ? " (some file sizes could not be determined)." : ".")
+        } else {
+          root.startBulkSpaceCheck(bulkSizeProcess.reciterId)
+        }
+      }
+      if (bulkSizeProcess.pendingRequestId !== 0) {
+        var pr = bulkSizeProcess.pendingRequestId
+        var prec = bulkSizeProcess.pendingReciterId
+        var psu = bulkSizeProcess.pendingSurahs
+        var purl = bulkSizeProcess.pendingUrlSurahs
+        var pcmd = bulkSizeProcess.pendingCommand
+        bulkSizeProcess.pendingRequestId = 0
+        bulkSizeProcess.pendingReciterId = ""
+        bulkSizeProcess.pendingSurahs = []
+        bulkSizeProcess.pendingUrlSurahs = ({})
+        bulkSizeProcess.pendingCommand = []
+        root.launchBulkSizeRequest(pr, prec, psu, purl, pcmd)
+      }
+    }
+  }
+
+  Process {
+    id: bulkSpaceProcess
+    property int requestId: 0
+    stdout: StdioCollector {
+      id: bulkSpaceStdout
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      if (bulkSpaceProcess.requestId !== root.bulkSizeRequestId) return
+      if (!root.bulkDownloadConfirmOpen) return
+      root.checkingBulkSpace = false
+      if (exitCode !== 0) {
+        root.pendingBulkError = "Could not determine free disk space."
+        return
+      }
+      var kb = parseInt(String(bulkSpaceStdout.text || "").trim(), 10)
+      if (!(kb >= 0)) {
+        root.pendingBulkError = "Could not determine free disk space."
+        return
+      }
+      root.pendingBulkAvailableBytes = kb * 1024
+      var required = root.pendingBulkExpectedBytes + root.bulkMinFreeBytes
+      if (root.pendingBulkAvailableBytes < required) {
+        root.pendingBulkError = "Not enough free disk space: "
+          + QuranData.formatBytes(root.pendingBulkAvailableBytes) + " available, "
+          + QuranData.formatBytes(required) + " needed (includes "
+          + QuranData.formatBytes(root.bulkMinFreeBytes) + " reserve)."
+      }
+    }
+  }
+
+  function launchBulkSizeRequest(requestId, reciterId, surahs, urlSurahs, cmd) {
+    bulkSizeProcess.requestId = requestId
+    bulkSizeProcess.reciterId = reciterId
+    bulkSizeProcess.surahs = surahs
+    bulkSizeProcess.urlSurahs = urlSurahs
+    bulkSizeProcess.command = cmd
+    bulkSizeProcess.running = true
+  }
+
+  function startBulkSpaceCheck(reciterId) {
+    root.checkingBulkSpace = true
+    root.pendingBulkAvailableBytes = 0
+    root.pendingBulkError = ""
+    if (bulkSpaceProcess.running) bulkSpaceProcess.running = false
+    bulkSpaceProcess.requestId = root.bulkSizeRequestId
+    var script = [
+      'p=$1',
+      'while [ ! -d "$p" ] && [ "$p" != "/" ]; do p=$(dirname -- "$p"); done',
+      "df -Pk -- \"$p\" | awk 'NR==2 {print $4}'"
+    ].join("\n")
+    bulkSpaceProcess.command = ["sh", "-c", script, "_", String(root.saveLocation)]
+    bulkSpaceProcess.running = true
+  }
+
+  function closeBulkDownloadConfirm() {
+    root.bulkDownloadConfirmOpen = false
+    root.bulkSizeRequestId += 1
+    root.checkingBulkSize = false
+    root.checkingBulkSpace = false
+    if (bulkSizeProcess.running) bulkSizeProcess.running = false
+    if (bulkSpaceProcess.running) bulkSpaceProcess.running = false
+    bulkSizeProcess.pendingRequestId = 0
+    bulkSizeProcess.pendingReciterId = ""
+    bulkSizeProcess.pendingSurahs = []
+    bulkSizeProcess.pendingUrlSurahs = ({})
+    bulkSizeProcess.pendingCommand = []
+  }
+
   // --- Bulk Download All Surahs for a Reciter ---
   Process {
     id: bulkDownloadProcess
@@ -1429,12 +1589,25 @@ BarWidget {
         }
         return
       }
+      if (exitCode === 73 || exitCode === 74) {
+        root.isBulkDownloading = false
+        root.bulkRunningInBackground = false
+        root.bulkQueue = []
+        root.showStatusModal("Download Stopped",
+          "Stopped bulk download for " + (reciter ? reciter.name : "reciter") + ": "
+          + (exitCode === 73
+              ? ("not enough free disk space (at least "
+                 + QuranData.formatBytes(root.bulkMinFreeBytes) + " must remain free).")
+              : "could not determine free disk space."))
+        return
+      }
       root.pendingBulkDone += 1
       if (!rec) {
         var failures = root.bulkFailures.slice()
         failures.push({ surahNum: bulkDownloadProcess.surahNum, reason: failure })
         root.bulkFailures = failures
       } else {
+        root.bulkDownloadedBytes += Number(rec.size || 0)
         root.refreshInstalledByReciter(reciter.id)
       }
       root.downloadNextInBulkQueue()
@@ -1458,15 +1631,44 @@ BarWidget {
     root.pendingBulkDone = 0
     root.bulkQueue = missing
     root.bulkFailures = []
+    root.checkingBulkSize = true
+    root.checkingBulkSpace = false
+    root.pendingBulkSizes = ({})
+    root.pendingBulkExpectedBytes = 0
+    root.pendingBulkUnknownSizes = 0
+    root.pendingBulkAvailableBytes = 0
+    root.pendingBulkError = ""
+    root.bulkSizeRequestId += 1
+    var requestId = root.bulkSizeRequestId
+    var urlToSurah = {}
+    var cmd = ["curl", "--parallel", "--parallel-max", "8", "-s", "-I", "-L", "--max-time", "8",
+      "-w", "%{http_code} %header{content-length} %{url_effective}\n"]
+    for (var ui = 0; ui < missing.length; ui++) {
+      var uSurah = missing[ui]
+      var uUrl = QuranData.buildAudioUrl(QuranData.DEFAULT_BASE_URL, reciter.specifier, uSurah, reciter)
+      urlToSurah[uUrl] = uSurah
+      cmd.push("-o", "/dev/null", uUrl)
+    }
     root.bulkDownloadConfirmOpen = true
+    if (bulkSizeProcess.running) {
+      bulkSizeProcess.pendingRequestId = requestId
+      bulkSizeProcess.pendingReciterId = reciter.id
+      bulkSizeProcess.pendingSurahs = missing
+      bulkSizeProcess.pendingUrlSurahs = urlToSurah
+      bulkSizeProcess.pendingCommand = cmd
+    } else {
+      root.launchBulkSizeRequest(requestId, reciter.id, missing, urlToSurah, cmd)
+    }
   }
 
   function startBulkDownload() {
+    if (root.checkingBulkSize || root.checkingBulkSpace || root.pendingBulkError !== "") return
     root.bulkDownloadConfirmOpen = false
     root.isBulkDownloading = true
     root.bulkCancelRequested = false
     root.bulkRunningInBackground = false
     root.bulkFailures = []
+    root.bulkDownloadedBytes = 0
     root.downloadNextInBulkQueue()
   }
 
@@ -1484,6 +1686,17 @@ BarWidget {
       var cr = root.findExactReciter(root.pendingBulkReciterId)
       root.showStatusModal("Download Cancelled", "Stopped bulk download for " + (cr ? cr.name : "reciter") + ".")
       root.refreshInstalledByReciter(root.pendingBulkReciterId)
+      return
+    }
+    if (root.bulkDownloadedBytes > root.bulkMaxBatchBytes) {
+      var overReciter = root.findExactReciter(root.pendingBulkReciterId)
+      root.bulkQueue = []
+      root.showStatusModal("Download Stopped",
+        "Stopped bulk download for " + (overReciter ? overReciter.name : "reciter")
+        + ": downloaded size exceeded the "
+        + QuranData.formatBytes(root.bulkMaxBatchBytes) + " batch limit.")
+      root.isBulkDownloading = false
+      root.bulkRunningInBackground = false
       return
     }
     if (!root.bulkQueue || root.bulkQueue.length === 0) {
@@ -1512,6 +1725,19 @@ BarWidget {
     }
     if (bulkDownloadProcess.running) return
     var nextSurah = root.bulkQueue.shift()
+    var nextReserve = Number(root.pendingBulkSizes[nextSurah] || 0)
+    if (!(nextReserve > 0)) nextReserve = root.bulkMaxFileBytes
+    if (root.bulkDownloadedBytes + nextReserve > root.bulkMaxBatchBytes) {
+      var limitReciter = root.findExactReciter(root.pendingBulkReciterId)
+      root.bulkQueue = []
+      root.isBulkDownloading = false
+      root.bulkRunningInBackground = false
+      root.showStatusModal("Download Stopped",
+        "Stopped bulk download for " + (limitReciter ? limitReciter.name : "reciter")
+        + ": next file would exceed the "
+        + QuranData.formatBytes(root.bulkMaxBatchBytes) + " batch limit.")
+      return
+    }
     root.pendingBulkCurrentSurah = nextSurah
     var reciter = root.findExactReciter(root.pendingBulkReciterId)
     if (!reciter || !reciter.specifier) {
@@ -2831,7 +3057,7 @@ BarWidget {
 
       MouseArea {
         anchors.fill: parent
-        onClicked: root.bulkDownloadConfirmOpen = false
+        onClicked: root.closeBulkDownloadConfirm()
       }
 
       Rectangle {
@@ -2876,15 +3102,60 @@ BarWidget {
             font.pixelSize: Style.font.caption
           }
 
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            visible: root.checkingBulkSize || root.pendingBulkExpectedBytes > 0
+            text: root.checkingBulkSize
+              ? "Checking batch size..."
+              : ((root.pendingBulkUnknownSizes > 0 ? "Estimated batch size: " : "Batch size: ")
+                 + QuranData.formatBytes(root.pendingBulkExpectedBytes)
+                 + (root.pendingBulkUnknownSizes > 0
+                    ? " (up to; " + root.pendingBulkUnknownSizes + " size(s) unavailable)"
+                    : ""))
+            color: Commons.Color.popups.text
+            opacity: 0.78
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            visible: root.checkingBulkSpace || root.pendingBulkAvailableBytes > 0
+            text: root.checkingBulkSpace
+              ? "Checking free disk space..."
+              : ("Free space: " + QuranData.formatBytes(root.pendingBulkAvailableBytes)
+                 + " (keeping at least " + QuranData.formatBytes(root.bulkMinFreeBytes) + " free)")
+            color: Commons.Color.popups.text
+            opacity: 0.78
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
+          Text {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            visible: root.pendingBulkError !== ""
+            text: root.pendingBulkError
+            color: Commons.Color.urgent
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+
           RowLayout {
             Layout.alignment: Qt.AlignRight
             spacing: Style.space(8)
             Button {
               text: "Cancel"
-              onClicked: root.bulkDownloadConfirmOpen = false
+              onClicked: root.closeBulkDownloadConfirm()
             }
             Button {
               text: "Download All"
+              enabled: !root.checkingBulkSize && !root.checkingBulkSpace && root.pendingBulkError === ""
               onClicked: root.startBulkDownload()
             }
           }

@@ -341,7 +341,8 @@ function formatBytes(bytes) {
   if (isNaN(b) || b <= 0) return "Unknown size";
   if (b < 1024) return b + " B";
   if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
-  return (b / (1024 * 1024)).toFixed(2) + " MB";
+  if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + " MB";
+  return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
 function buildAudioUrl(baseUrl, specifier, surahNum, reciter) {
