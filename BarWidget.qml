@@ -22,6 +22,11 @@ BarWidget {
   property int savedPositionMs: 0
   property int pendingSeekMs: -1
   property string repeatMode: "none" // "none", "once", "multiple"
+  property bool seekInProgress: false
+  property int seekTargetMs: -1
+  property int seekSettleTicks: 0
+  property int seekStallTicks: 0
+  property int seekSettlePositionMs: -1
   property bool shuffleEnabled: false
   property bool autoPlayNext: true
   property string saveLocation: Quickshell.env("HOME") + "/Music/Quran"
@@ -102,6 +107,10 @@ BarWidget {
   readonly property var browsedReciter: QuranData.getReciter(root.browseReciterId || root.currentReciterId)
   readonly property var currentSurah: QuranData.getSurah(root.currentSurahNum)
   readonly property bool isPlaying: player.playbackState === MediaPlayer.PlayingState
+  readonly property bool isMediaFetching: player.mediaStatus === MediaPlayer.LoadingMedia
+    || player.mediaStatus === MediaPlayer.BufferingMedia
+    || player.mediaStatus === MediaPlayer.StalledMedia
+  readonly property bool isSeekFetching: root.seekInProgress
   readonly property string stateDir: Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")
   readonly property string stateFilePath: root.stateDir + "/omarchy/quran-audio-state.json"
   readonly property string libraryManifestPath: root.stateDir + "/omarchy/quran-audio-downloads.json"
@@ -834,6 +843,12 @@ BarWidget {
         var currentSrc = player.source
         player.stop()
         root.pendingSeekMs = resumeMs > 0 ? resumeMs : -1
+        root.seekPending = resumeMs > 0
+        root.seekTargetMs = resumeMs > 0 ? resumeMs : -1
+        root.seekSettleTicks = 0
+        root.seekStallTicks = 0
+        root.seekSettlePositionMs = -1
+        root.seekInProgress = resumeMs > 0
         player.source = ""
         player.source = currentSrc
         player.play()
@@ -859,20 +874,70 @@ BarWidget {
       if ((player.mediaStatus === MediaPlayer.LoadedMedia || player.mediaStatus === MediaPlayer.BufferedMedia)
           && root.pendingSeekMs >= 0) {
         const target = root.pendingSeekMs
-        if (target > 0) player.position = target
         root.pendingSeekMs = -1
         root.seekPending = false
-      }
-      if (player.mediaStatus === MediaPlayer.EndOfMedia) {
-        if (root.repeatMode === "once") {
-          player.position = 0
-          player.play()
-        } else if (root.shuffleEnabled || root.repeatMode === "multiple" || root.autoPlayNext) {
-          root.pickNextSurah(true)
+        if (target > 0) {
+          root.seekTargetMs = target
+          root.seekSettleTicks = 0
+          root.seekStallTicks = 0
+          root.seekSettlePositionMs = -1
+          root.seekInProgress = true
+          player.position = target
         } else {
-          root.savedPositionMs = 0
-          root.saveState()
+          root.seekTargetMs = -1
+          root.seekStallTicks = 0
+          root.seekInProgress = false
         }
+      }
+      if (player.mediaStatus === MediaPlayer.EndOfMedia && !endOfMediaTimer.running) {
+        endOfMediaTimer.start()
+      }
+    }
+  }
+
+  Timer {
+    id: endOfMediaTimer
+    interval: 0
+    repeat: false
+    onTriggered: root.handleEndOfMedia()
+  }
+
+  Timer {
+    id: seekSettleTimer
+    interval: 250
+    repeat: true
+    running: root.seekInProgress
+    onTriggered: {
+      if (root.isMediaFetching) {
+        root.seekSettleTicks = 0
+        root.seekStallTicks = 0
+        root.seekSettlePositionMs = -1
+        return
+      }
+      if (player.playbackState !== MediaPlayer.PlayingState) {
+        // Never leave play/pause disabled if playback stopped or paused
+        // without a fetch still in flight.
+        root.seekStallTicks += 1
+        if (root.seekStallTicks >= 4) {
+          root.seekSettleTicks = 0
+          root.seekStallTicks = 0
+          root.seekTargetMs = -1
+          root.seekInProgress = false
+        }
+        return
+      }
+      root.seekStallTicks = 0
+      if (root.seekSettlePositionMs < 0) {
+        root.seekSettlePositionMs = player.position
+        return
+      }
+      if (player.position === root.seekSettlePositionMs) return
+      root.seekSettlePositionMs = player.position
+      root.seekSettleTicks += 1
+      if (root.seekSettleTicks >= 2) {
+        root.seekSettleTicks = 0
+        root.seekTargetMs = -1
+        root.seekInProgress = false
       }
     }
   }
@@ -930,12 +995,46 @@ BarWidget {
 
     root.pendingSeekMs = (resumePosMs && resumePosMs > 0) ? resumePosMs : -1
     root.seekPending = root.pendingSeekMs > 0
+    root.seekTargetMs = root.pendingSeekMs > 0 ? root.pendingSeekMs : -1
+    root.seekSettleTicks = 0
+    root.seekStallTicks = 0
+    root.seekSettlePositionMs = -1
+    root.seekInProgress = root.seekPending
     player.source = src
     player.play()
     root.saveState()
   }
 
+  function handleEndOfMedia() {
+    if (root.repeatMode === "once") {
+      root.repeatMode = "none"
+      root.savedPositionMs = 0
+      player.stop()
+      root.saveState()
+      root.replayCurrentSurah()
+    } else if (root.repeatMode === "multiple") {
+      root.replayCurrentSurah()
+    } else if (root.autoPlayNext) {
+      root.pickNextSurah(true)
+    } else {
+      root.savedPositionMs = 0
+      root.seekTargetMs = -1
+      root.seekSettleTicks = 0
+      root.seekStallTicks = 0
+      root.seekInProgress = false
+      root.saveState()
+    }
+  }
+
+  function replayCurrentSurah() {
+    root.savedPositionMs = 0
+    player.stop()
+    player.source = ""
+    root.playSurah(root.currentSurahNum, root.currentReciterId, 0)
+  }
+
   function togglePlayStop() {
+    if (root.isSeekFetching) return
     if (root.isPlaying) {
       root.savedPositionMs = player.position
       player.stop()
@@ -945,13 +1044,28 @@ BarWidget {
     }
   }
 
+  function seekToMs(targetMs) {
+    var clamped = Math.max(0, Math.round(targetMs))
+    root.seekTargetMs = clamped
+    root.seekSettleTicks = 0
+    root.seekStallTicks = 0
+    root.seekSettlePositionMs = -1
+    root.seekInProgress = true
+    player.position = clamped
+  }
+
   function seekByMs(deltaMs) {
-    var baseMs = root.isPlaying ? player.position : root.savedPositionMs
+    // While a seek is still settling, player.position may not reflect the
+    // requested target yet; accumulate from the pending target so repeated
+    // +/-15s presses add up instead of overwriting each other.
+    var baseMs = root.isPlaying
+      ? ((root.seekInProgress && root.seekTargetMs >= 0) ? root.seekTargetMs : player.position)
+      : root.savedPositionMs
     var maxMs = player.duration > 0 ? player.duration : Math.max(0, baseMs + deltaMs)
-    var targetMs = Math.max(0, Math.min(maxMs, baseMs + deltaMs))
+    var targetMs = Math.max(0, Math.min(maxMs, Math.round(baseMs + deltaMs)))
     root.savedPositionMs = targetMs
     if (root.isPlaying && player.duration > 0) {
-      player.position = targetMs
+      root.seekToMs(targetMs)
     }
     root.saveState()
   }
@@ -1625,13 +1739,16 @@ BarWidget {
           Layout.fillWidth: true
           implicitHeight: Style.space(18)
           enabled: player.duration > 0
+          // Keep keyboard focus on the panel so Left/Right always seek +/-15s
+          // even after the slider has been dragged with the mouse.
+          focusPolicy: Qt.NoFocus
           from: 0
           to: player.duration > 0 ? player.duration : 1
           value: seekSlider.pressed ? seekSlider.value : (root.isPlaying && root.playerReady ? player.position : Math.min(root.savedPositionMs, to))
 
           onMoved: {
             if (root.isPlaying) {
-              player.position = Math.round(value)
+              root.seekToMs(Math.round(value))
             } else {
               root.savedPositionMs = Math.round(value)
             }
@@ -1642,7 +1759,7 @@ BarWidget {
               var targetMs = Math.round(value)
               root.savedPositionMs = targetMs
               if (root.isPlaying) {
-                player.position = targetMs
+                root.seekToMs(targetMs)
               }
               root.saveState()
             }
@@ -1697,6 +1814,7 @@ BarWidget {
 
           Button {
             text: root.isPlaying ? "󰓛" : "󰐊"
+            enabled: !root.isSeekFetching
             onClicked: root.togglePlayStop()
           }
 
