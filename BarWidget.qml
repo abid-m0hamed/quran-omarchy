@@ -135,6 +135,10 @@ BarWidget {
     root.popupOpen = false
   }
 
+  function clearSearchFocus() {
+    if (searchField.activeFocus) searchField.focus = false
+  }
+
   function showStatusModal(title, message) {
     root.statusModalTitle = title
     root.statusModalMessage = message
@@ -217,6 +221,8 @@ BarWidget {
       resolveCanonicalSaveLocation()
       refreshInstalledFiles()
       rebuildBrowseModel()
+    } else {
+      root.clearSearchFocus()
     }
   }
 
@@ -2017,7 +2023,10 @@ BarWidget {
 
         Button {
           text: "󰁍 Back"
-          onClicked: root.activePage = "player"
+          onClicked: {
+            root.clearSearchFocus()
+            root.activePage = "player"
+          }
         }
 
         Item { Layout.fillWidth: true }
@@ -2100,13 +2109,19 @@ BarWidget {
         // Analytics button
         Button {
           text: "󰄨"
-          onClicked: root.activePage = "analytics"
+          onClicked: {
+            root.clearSearchFocus()
+            root.activePage = "analytics"
+          }
         }
 
         // Settings button
         Button {
           text: "󰒓"
-          onClicked: root.activePage = "settings"
+          onClicked: {
+            root.clearSearchFocus()
+            root.activePage = "settings"
+          }
         }
       }
 
@@ -2160,6 +2175,7 @@ BarWidget {
           }
 
           onPressedChanged: {
+            if (pressed) root.clearSearchFocus()
             if (!pressed && player.duration > 0) {
               var targetMs = Math.round(value)
               root.savedPositionMs = targetMs
@@ -2203,35 +2219,83 @@ BarWidget {
 
         // Media Controls: Shuffle toggle, Prev, Play/Stop, Next, Repeat
         RowLayout {
+          id: mediaControls
           Layout.alignment: Qt.AlignHCenter
           spacing: Style.space(10)
 
+          readonly property real buttonScale: 1.1
+          readonly property int buttonFontSize: Math.round(Style.font.body * buttonScale)
+          readonly property int buttonPaddingX: Math.round(Style.spacing.controlPaddingX * buttonScale)
+          readonly property int buttonPaddingY: Math.round(Style.spacing.controlPaddingY * buttonScale)
+
           Button {
             text: "󰒟"
+            fontSize: mediaControls.buttonFontSize
+            horizontalPadding: mediaControls.buttonPaddingX
+            verticalPadding: mediaControls.buttonPaddingY
             opacity: root.shuffleEnabled ? 1.0 : 0.45
-            onClicked: root.toggleShuffle()
+            onClicked: {
+              root.clearSearchFocus()
+              root.toggleShuffle()
+            }
           }
 
           Button {
             text: "󰒮"
-            onClicked: root.prevSurah()
+            fontSize: mediaControls.buttonFontSize
+            horizontalPadding: mediaControls.buttonPaddingX
+            verticalPadding: mediaControls.buttonPaddingY
+            onClicked: {
+              root.clearSearchFocus()
+              root.prevSurah()
+            }
           }
 
           Button {
+            id: playPauseButton
             text: root.canStopPlayback ? "󰓛" : "󰐊"
+            fontSize: mediaControls.buttonFontSize
+            horizontalPadding: mediaControls.buttonPaddingX
+            verticalPadding: mediaControls.buttonPaddingY
+            foreground: Commons.Color.popups.background
+            background: Commons.Color.popups.text
+            color: {
+              var bg = Commons.Color.popups.text
+              if (!playPauseButton.hot) return bg
+              var fg = Commons.Color.popups.background
+              var a = 0.16
+              return Qt.rgba(bg.r * (1 - a) + fg.r * a,
+                             bg.g * (1 - a) + fg.g * a,
+                             bg.b * (1 - a) + fg.b * a, 1)
+            }
             enabled: !root.isSeekFetching || root.canStopPlayback
-            onClicked: root.togglePlayStop()
+            onClicked: {
+              root.clearSearchFocus()
+              root.togglePlayStop()
+            }
           }
 
           Button {
             text: "󰒭"
-            onClicked: root.nextSurah(false)
+            fontSize: mediaControls.buttonFontSize
+            horizontalPadding: mediaControls.buttonPaddingX
+            verticalPadding: mediaControls.buttonPaddingY
+            onClicked: {
+              root.clearSearchFocus()
+              root.nextSurah(false)
+            }
           }
 
           Button {
             text: root.repeatMode === "once" ? "󰑘" : (root.repeatMode === "multiple" ? "󰑖" : "󰑗")
+            fontSize: mediaControls.buttonFontSize
+            horizontalPadding: mediaControls.buttonPaddingX
+            verticalPadding: mediaControls.buttonPaddingY
             opacity: root.repeatMode === "none" ? 0.5 : 1.0
-            onClicked: root.cycleRepeat()
+            onClicked: {
+              root.clearSearchFocus()
+              root.cycleRepeat()
+            }
           }
         }
 
@@ -2243,15 +2307,23 @@ BarWidget {
           Button {
             Layout.fillWidth: true
             Layout.preferredWidth: 1
+            iconText: "󰭣"
             text: "Read ↗"
-            onClicked: Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number)
+            onClicked: {
+              root.clearSearchFocus()
+              Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number)
+            }
           }
 
           Button {
             Layout.fillWidth: true
             Layout.preferredWidth: 1
+            iconText: "󱆀"
             text: "Tafsir ↗"
-            onClicked: Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number + "/1/tafsirs/en-tafisr-ibn-kathir")
+            onClicked: {
+              root.clearSearchFocus()
+              Qt.openUrlExternally("https://quran.com/" + root.currentSurah.number + "/1/tafsirs/en-tafisr-ibn-kathir")
+            }
           }
         }
 
@@ -2282,7 +2354,10 @@ BarWidget {
             anchors.fill: parent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
-            onClicked: root.browseOpen = !root.browseOpen
+            onClicked: {
+              root.clearSearchFocus()
+              root.browseOpen = !root.browseOpen
+            }
           }
         }
 
@@ -2301,21 +2376,30 @@ BarWidget {
               Layout.fillWidth: true
               text: "Surah"
               opacity: root.browseTab === "surah" ? 1.0 : 0.65
-              onClicked: root.browseTab = "surah"
+              onClicked: {
+                root.clearSearchFocus()
+                root.browseTab = "surah"
+              }
             }
 
             Button {
               Layout.fillWidth: true
               text: "Reciter"
               opacity: root.browseTab === "reciter" ? 1.0 : 0.65
-              onClicked: root.browseTab = "reciter"
+              onClicked: {
+                root.clearSearchFocus()
+                root.browseTab = "reciter"
+              }
             }
 
             Button {
               Layout.fillWidth: true
               text: "Favorites"
               opacity: root.browseTab === "favorites" ? 1.0 : 0.65
-              onClicked: root.browseTab = "favorites"
+              onClicked: {
+                root.clearSearchFocus()
+                root.browseTab = "favorites"
+              }
             }
           }
 
@@ -2324,7 +2408,6 @@ BarWidget {
             id: searchField
             Layout.fillWidth: true
             implicitWidth: 0
-            clip: true
             placeholderText: root.browseTab === "surah"
               ? "Search surah..."
               : (root.browseTab === "reciter" ? "Search reciter..." : "Search favorites...")
@@ -2335,6 +2418,10 @@ BarWidget {
               if (root.browseTab === "surah") root.searchSurah = text
               else if (root.browseTab === "reciter") root.searchReciter = text
               else root.searchFavorites = text
+            }
+            Keys.onEscapePressed: function(event) {
+              searchField.focus = false
+              event.accepted = true
             }
           }
 
@@ -2382,6 +2469,7 @@ BarWidget {
                   anchors.margins: -Style.space(4)
                   cursorShape: Qt.PointingHandCursor
                   onClicked: {
+                    root.clearSearchFocus()
                     var next = Object.assign({}, root.dismissedPartialNotes)
                     next[root.browsedReciter.id] = true
                     root.dismissedPartialNotes = next
@@ -2463,6 +2551,7 @@ BarWidget {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
+                  root.clearSearchFocus()
                   if (isSurahTab) {
                     root.savedPositionMs = 0
                     root.playSurah(modelData.number, root.browsedReciter.id, 0)
@@ -2519,6 +2608,7 @@ BarWidget {
                   text: starred ? "󰓎" : "󰓒"
                   opacity: starred ? 1.0 : 0.6
                   onClicked: {
+                    root.clearSearchFocus()
                     if (isReciterTab) root.toggleFavoriteReciter(modelData.id)
                     else root.toggleFavorite(itemReciterId, itemSurahNum)
                   }
@@ -2530,6 +2620,7 @@ BarWidget {
                   text: "󰇚"
                   enabled: isReciterTab ? !root.isBulkDownloading : true
                   onClicked: {
+                    root.clearSearchFocus()
                     if (isReciterTab) root.requestBulkDownload(modelData.id)
                     else root.requestDownload(itemSurahNum, itemReciterId)
                   }
@@ -2584,6 +2675,7 @@ BarWidget {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                      root.clearSearchFocus()
                       root.statusModalOpen = false
                       root.bulkRunningInBackground = false
                     }
@@ -2596,6 +2688,7 @@ BarWidget {
                   text: "󰩹"
                   opacity: 0.78
                   onClicked: {
+                    root.clearSearchFocus()
                     if (isReciterTab) root.requestDeleteReciter(modelData.id)
                     else root.requestDeleteSurah(itemReciterId, itemSurahNum)
                   }
@@ -2868,7 +2961,10 @@ BarWidget {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.applySaveLocation()
+              onClicked: {
+                root.clearSearchFocus()
+                root.applySaveLocation()
+              }
             }
           }
         }
@@ -2900,6 +2996,7 @@ BarWidget {
           ToggleSwitch {
               checked: root.autoPlayNext
               onToggled: {
+                  root.clearSearchFocus()
                   root.autoPlayNext = !root.autoPlayNext
                   root.saveState()
               }
@@ -2966,6 +3063,7 @@ BarWidget {
       MouseArea {
         anchors.fill: parent
         onClicked: {
+          root.clearSearchFocus()
           if (headProcess.running) headProcess.running = false
           root.checkingDownloadSize = false
           root.downloadConfirmOpen = false
@@ -3031,6 +3129,7 @@ BarWidget {
             Button {
               text: "Cancel"
               onClicked: {
+                root.clearSearchFocus()
                 if (headProcess.running) headProcess.running = false
                 root.checkingDownloadSize = false
                 root.downloadConfirmOpen = false
@@ -3039,7 +3138,10 @@ BarWidget {
             Button {
               text: "Download"
               enabled: !root.checkingDownloadSize
-              onClicked: root.startDownload()
+              onClicked: {
+                root.clearSearchFocus()
+                root.startDownload()
+              }
             }
           }
         }
@@ -3057,7 +3159,10 @@ BarWidget {
 
       MouseArea {
         anchors.fill: parent
-        onClicked: root.closeBulkDownloadConfirm()
+        onClicked: {
+          root.clearSearchFocus()
+          root.closeBulkDownloadConfirm()
+        }
       }
 
       Rectangle {
@@ -3151,12 +3256,18 @@ BarWidget {
             spacing: Style.space(8)
             Button {
               text: "Cancel"
-              onClicked: root.closeBulkDownloadConfirm()
+              onClicked: {
+                root.clearSearchFocus()
+                root.closeBulkDownloadConfirm()
+              }
             }
             Button {
               text: "Download All"
               enabled: !root.checkingBulkSize && !root.checkingBulkSpace && root.pendingBulkError === ""
-              onClicked: root.startBulkDownload()
+              onClicked: {
+                root.clearSearchFocus()
+                root.startBulkDownload()
+              }
             }
           }
         }
@@ -3223,11 +3334,15 @@ BarWidget {
             spacing: Style.space(8)
             Button {
               text: "Cancel"
-              onClicked: root.cancelBulkDownload()
+              onClicked: {
+                root.clearSearchFocus()
+                root.cancelBulkDownload()
+              }
             }
             Button {
               text: "Run in background"
               onClicked: {
+                root.clearSearchFocus()
                 root.statusModalOpen = false
                 root.bulkRunningInBackground = true
               }
@@ -3248,7 +3363,10 @@ BarWidget {
 
       MouseArea {
         anchors.fill: parent
-        onClicked: root.deleteConfirmOpen = false
+        onClicked: {
+          root.clearSearchFocus()
+          root.deleteConfirmOpen = false
+        }
       }
 
       Rectangle {
@@ -3302,11 +3420,17 @@ BarWidget {
             spacing: Style.space(8)
             Button {
               text: "Cancel"
-              onClicked: root.deleteConfirmOpen = false
+              onClicked: {
+                root.clearSearchFocus()
+                root.deleteConfirmOpen = false
+              }
             }
             Button {
               text: "Delete"
-              onClicked: root.confirmDelete()
+              onClicked: {
+                root.clearSearchFocus()
+                root.confirmDelete()
+              }
             }
           }
         }
@@ -3324,7 +3448,10 @@ BarWidget {
 
       MouseArea {
         anchors.fill: parent
-        onClicked: root.statusModalOpen = false
+        onClicked: {
+          root.clearSearchFocus()
+          root.statusModalOpen = false
+        }
       }
 
       Rectangle {
@@ -3373,11 +3500,21 @@ BarWidget {
             Layout.alignment: Qt.AlignRight
             Button {
               text: "OK"
-              onClicked: root.statusModalOpen = false
+              onClicked: {
+                root.clearSearchFocus()
+                root.statusModalOpen = false
+              }
             }
           }
         }
       }
+    }
+
+    // Clicking on non-interactive space unfocuses the search field
+    MouseArea {
+      anchors.fill: parent
+      z: -1
+      onPressed: root.clearSearchFocus()
     }
   }
 }
