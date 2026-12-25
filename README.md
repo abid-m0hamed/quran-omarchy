@@ -1,6 +1,6 @@
 # Quran Audio Player
 
-An Omarchy shell bar widget for streaming and offline playback of Quran recitations, featuring persistent state, reciter and surah management, and listening analytics.
+An Omarchy bar widget for streaming and downloading Quran recitations. Browse or search by reciter, surah, or favorites; control playback with keyboard shortcuts, repeat modes, and autoplay; and track listening with a 7-day history and top surahs and reciters. Restores playback state and favorites, follows audio output changes, supports custom storage, and offers offline single or bulk downloads with progress, error reporting, disk-space safeguards, and safe deletion of managed files.
 
 ![Desktop Screenshot](preview.png)
 ![Bar Widget](screenshots/homepage.png)
