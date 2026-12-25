@@ -2,16 +2,16 @@
   "schemaVersion": 1,
   "id": "io.github.abid-m0hamed.quran-omarchy",
   "name": "Quran Audio Player",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "author": "abid-m0hamed",
-  "description": "Listen to Quran recitations with reciter/surah browsing, offline downloads, state persistence, and listening analytics.",
+  "description": "An Omarchy bar widget for streaming and downloading Quran recitations. Browse by reciter, surah, or favorites; search the catalog; and control playback with keyboard shortcuts, repeat modes, and autoplay. Tracks listening time with a 7-day history and top surahs and reciters, and restores playback state and favorites across sessions. Supports automatic audio output routing, custom storage, and offline single or bulk surah downloads with progress, detailed error reporting, disk-space and batch-size safeguards, and safe deletion of plugin-managed files.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Quran Audio Player",
-    "description": "Quran audio player with reciter and surah browser, offline downloads, and listening analytics",
+    "description": "Stream and download Quran recitations from the bar with browsable reciters, surahs, and favorites, keyboard controls, offline bulk downloads with disk-space safeguards, and listening analytics.",
     "category": "Media",
     "allowMultiple": false,
     "defaultSection": "right"

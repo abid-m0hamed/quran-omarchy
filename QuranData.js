@@ -171,6 +171,85 @@ var RECITERS = [
     id: "wadih_al_yamani_hafs_an_asim",
     name: "Wadee Al Yamani",
     specifier: "wadih-al-yamani/hafs-an-asim"
+  },
+  {
+    id: "ahmed_al_saeed_mandour_hafs_an_asim",
+    name: "Ahmed Al Saeed Mandour",
+    specifier: "ahmed-al-saeed-mandour/hafs-an-asim",
+    availableSurahs: [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 35, 36, 37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 49, 50, 52, 53, 54, 55, 56, 57, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 73, 74, 75, 76, 78, 84, 85, 86, 89, 91, 95, 96, 97, 98, 102, 103]
+  },
+  {
+    id: "nabil_al_rifai_hafs_an_asim",
+    name: "Nabil Ar-Rifai",
+    specifier: "nabil-al-rifai/hafs-an-asim"
+  },
+  {
+    id: "abdelmanan_abdelhalim_falata_hafs_an_asim",
+    name: "Abdelmanan Abdelhalim Falata",
+    specifier: "abdelmanan-abdelhalim-falata/hafs-an-asim"
+  },
+  {
+    id: "ibi_idris_hafs_an_asim",
+    name: "Ibrahim Idris",
+    specifier: "ibi-idris/hafs-an-asim",
+    availableSurahs: [78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
+  },
+  {
+    id: "abdullah_abu_al_naja_hafs_an_asim",
+    name: "Abdullah Abu Al Naja",
+    specifier: "abdullah-abu-al-naja/hafs-an-asim",
+    availableSurahs: [1, 20, 34, 50, 69, 70, 71, 72, 73, 74, 75, 76, 87, 99, 109, 110, 112]
+  },
+  {
+    id: "ali_salah_omar_hafs_an_asim",
+    name: "Ali Salah Omar",
+    specifier: "ali-salah-omar/hafs-an-asim",
+    availableSurahs: [1, 12, 13, 14, 15, 18, 19, 23, 25, 32, 34, 35, 36, 38, 39, 40, 44, 46, 47, 48, 49, 50, 51, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 73, 75, 76, 77, 79, 80, 83, 86, 88, 91, 92, 97, 112],
+    unpaddedSurahs: [23, 40, 55, 97]
+  },
+  {
+    id: "mohammed_yahya_tahir_hafs_an_asim",
+    name: "Mohammed Yahya Tahir",
+    specifier: "mohammed-yahya-tahir/hafs-an-asim"
+  },
+  {
+    id: "ahmed_al_agamy_hafs_an_asim",
+    name: "Ahmed Al Agamy",
+    specifier: "ahmed-al-agamy/hafs-an-asim"
+  },
+  {
+    id: "asim_al_luhaidan_hafs_an_asim",
+    name: "Asim Al Luhaidan",
+    specifier: "asim-al-luhaidan/hafs-an-asim"
+  },
+  {
+    id: "salah_msly_hafs_an_asim",
+    name: "Salah Musalli",
+    specifier: "salah-msly/hafs-an-asim",
+    availableSurahs: [50, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114]
+  },
+  {
+    id: "anas_al_maiman_hafs_an_asim",
+    name: "Anas Al Maiman",
+    specifier: "anas-al-maiman/hafs-an-asim"
+  },
+  {
+    id: "fahd_al_kandari_hafs_an_asim",
+    name: "Fahd Al Kandari",
+    specifier: "fahd-al-kandari/hafs-an-asim",
+    availableSurahs: [1, 2, 6, 12, 14, 17, 18, 19, 22, 23, 30, 31, 32, 36, 42, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114],
+    unpaddedSurahs: [18, 54, 74, 76]
+  },
+  {
+    id: "umar_sildinskiy_hafs_an_asim",
+    name: "Umar Sildinskiy",
+    specifier: "umar-sildinskiy/hafs-an-asim",
+    availableSurahs: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114]
+  },
+  {
+    id: "osama_muhammad_abu_zaid_hafs_an_asim",
+    name: "Osama Abu Zaid",
+    specifier: "osama-muhammad-abu-zaid/hafs-an-asim"
   }
 ];
 
